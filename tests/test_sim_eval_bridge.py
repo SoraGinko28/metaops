@@ -1,4 +1,4 @@
-"""Unit tests for `metaops.sim_eval_bridge` command construction and safety guards."""
+"""Unit tests for `metaops.sim_eval_bridge` command construction and rev-3075 schema."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from metaops.sim_eval_bridge import (
+    DEFAULT_SIM_EVAL_METRICS,
     SimEvalCaptureConfig,
     build_real_gpu_capture_cmd,
     build_zero_gpu_capture_cmd,
@@ -64,7 +65,6 @@ def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> 
         lib_path=fake_so,
         base_env={"PATH": "/usr/bin", "CUDA_VISIBLE_DEVICES": "3"},
     )
-    # Outer nsys process MUST NEVER receive LD_PRELOAD
     assert "LD_PRELOAD" not in sim_outer_env
     assert sim_argv[:4] == ["nsys", "profile", "-t", "nvtx"]
     env_idx = sim_argv.index("env")
@@ -77,26 +77,26 @@ def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> 
     assert "-u" in env_tokens and "CUDA_VISIBLE_DEVICES" in env_tokens
 
 
-def test_write_sim_evaluator_request_schema(tmp_path: Path) -> None:
-    req = write_sim_evaluator_request(tmp_path, runs=2, repomix_line_count=128)
+def test_write_sim_evaluator_request_rev3075_schema(tmp_path: Path) -> None:
+    assert DEFAULT_SIM_EVAL_METRICS == (
+        "callwatch_stack_distance",
+        "callwatch_call_order_distance",
+        "nsys_structure_distance",
+    )
+    req = write_sim_evaluator_request(
+        tmp_path,
+        runs=2,
+        thread_matcher="MatchThreadByStackSet",
+        nsys_matcher="MatchThreadByNsysTimeline",
+    )
     data = json.loads(req.read_text(encoding="utf-8"))
-    assert data["nsys_mode"] == "canonical_cuda"
-    assert data["nsys_thread_name"] == "cuda_runtime"
+    assert data["thread_matcher"] == "MatchThreadByStackSet"
+    assert data["nsys_matcher"] == "MatchThreadByNsysTimeline"
+    assert data["spec"]["metric_ids"] == list(DEFAULT_SIM_EVAL_METRICS)
+    assert sum(data["spec"]["weights"]) == pytest.approx(1.0)
     assert len(data["result"]["ground_truth"]) == 2
     assert len(data["result"]["simulated"]) == 2
-    assert data["result"]["ground_truth"][0]["code_diff"] == {
-        "code_diff": "",
-        "repomix_line_count": 128,
-    }
-    assert sum(data["spec"]["weights"]) == pytest.approx(1.0)
-
-    req_no_cd = write_sim_evaluator_request(
-        tmp_path / "no_cd",
-        runs=2,
-        metric_ids=("callwatch_stack_distance", "nsys_structure_distance"),
-        include_code_diff=False,
-    )
-    assert req_no_cd.is_file()
-    data2 = json.loads(req_no_cd.read_text(encoding="utf-8"))
-    assert "no_code_diff" in data2["result"]["ground_truth"][0]
-    assert data2["result"]["ground_truth"][0]["no_code_diff"] is None
+    gt0 = data["result"]["ground_truth"][0]
+    assert "thread_id2stack_sets" in gt0["callwatch"]
+    assert "row2timeline_data" in gt0["nsys"]
+    assert "code_diff" not in gt0

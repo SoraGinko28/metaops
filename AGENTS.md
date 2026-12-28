@@ -5,7 +5,7 @@
 ## 1. 核心定位与分层协作
 
 - **`metaops`**：底层 C `LD_PRELOAD` CUDA 拦截器（`libmetaops_cuda.so`）+ 上层非原生算子 Meta 化与校准引擎，在纯 CPU 节点以零显存运行未修改 AI 框架（PyTorch / Megatron / Miles / SGLang / vLLM / GPUDirect KV）。
-- **[`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator)**：独立通用确定性白盒评估器，对 Real GPU 与 Zero-GPU 采集的 $N \ge 2$ 组 `callwatch` + `nsys` 轨迹输出四维评分与 Perfetto 双轨对比 Trace。
+- **[`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator)**：独立通用确定性白盒评估器，对 Real GPU 与 Zero-GPU 采集的 $N \ge 2$ 组 `callwatch` + `nsys` 轨迹按 `(pid, tid)` 组织线程特征并通过双星型线程匹配输出三项核心距离指标（`callwatch_stack_distance`、`callwatch_call_order_distance`、`nsys_structure_distance`）与 Perfetto 双轨对比 Trace。
 
 ## 2. 一键采集与对齐评估（`metaops` → `sim_evaluator`）
 
@@ -61,7 +61,7 @@ Agent 为评测文档或 Issue 生成真实的 `ui.perfetto.dev` 双轨对比截
 2. **用真实浏览器渲染并截 Retina 图（2x DPR，`1440×900`）**：
    - 交互式浏览器 Agent（如 `ego-browser`）：打开 `https://ui.perfetto.dev` → 点击 `Open trace file` 导入 `.json.gz` → 展开 `Real GPU — nsys CUPTI` 与 `Zero-GPU — nsys NVTX (MetaOps)` 两条轨道 → 按键盘 `f` 键全屏对齐 → 截图保存。
    - 无头自动化（Playwright）：通过 `page.locator('input[type="file"]').set_input_files(trace_path)` 载入本地 `.json.gz`，展开轨道并 `page.keyboard.press("f")`，设置 `device_scale_factor=2` 保存 PNG（完整脚本模板见 `sim_evaluator/AGENTS.md`）。
-3. **证据一致性**：图注中的事件总数、时间跨度和四维得分必须与同批次 `report.md` / `report.json` 严格一致。
+3. **证据一致性**：图注中的事件总数、时间跨度、匹配线程列数（`K`）与三项指标得分必须与同批次 `report.md` / `report.json` 严格一致。
 
 ## 5. 开发与提交约束
 

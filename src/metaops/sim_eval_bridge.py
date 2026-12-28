@@ -1,15 +1,16 @@
 """End-to-end capture and evaluation bridge between `metaops` and `sim_evaluator`.
 
 Automates the exact Real-GPU (CUPTI) vs Zero-GPU (NVTX + `libmetaops_cuda.so`)
-multi-run (`N >= 2`) capture protocol required by `cklxx/sim_evaluator`:
+multi-run (`N >= 2`) capture protocol required by `cklxx/sim_evaluator` (rev 3075
+thread-aligned 3-metric contract):
 
 1. Keeps `LD_PRELOAD=libmetaops_cuda.so` strictly inside `env ...` *after*
    `nsys profile -t nvtx` so `nsys` itself is never hijacked.
-2. Enforces `callwatch --allowed-dirs` isolation so `metaops` internal frames
-   never leak into user-workload call stacks.
+2. Enforces `callwatch --allowed-dirs` isolation (`--strict`, unlimited user-code
+   stack depth) so `metaops` internal frames never leak into user call stacks.
 3. Emits a `sim-evaluator from-dir` compatible directory (`gt_0..N-1`,
-   `sim_0..N-1`, plus `request.json`) and optionally invokes `sim_evaluator`
-   to render `report.md` and dual-track Perfetto `.json.gz` traces.
+   `sim_0..N-1`, plus prepared thread-keyed `request.json`) and optionally invokes
+   `sim_evaluator` to render `report.md` and dual-track Perfetto `.json.gz` traces.
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ DEFAULT_SIM_EVAL_METRICS: tuple[str, ...] = (
     "callwatch_stack_distance",
     "callwatch_call_order_distance",
     "nsys_structure_distance",
-    "executed_code_line_difference",
 )
 
 
@@ -54,7 +54,8 @@ class SimEvalCaptureConfig:
     control_plane_cpu: bool = True
     paced: bool = False
     export_sqlite: bool = True
-    repomix_line_count: int | None = None
+    thread_matcher: str | None = None
+    nsys_matcher: str | None = None
     allow_metaops_frames: bool = False
     extra_env: Mapping[str, str] = field(default_factory=dict)
 
@@ -187,7 +188,6 @@ def build_zero_gpu_capture_cmd(
     inner_env["METAOPS_CUDA_NVTX"] = "1"
     inner_env.pop("CUDA_VISIBLE_DEVICES", None)
 
-    # Emit only keys added or modified relative to outer_env inside `env ...`
     env_assignments: list[str] = ["env", "-u", "CUDA_VISIBLE_DEVICES"]
     for key in sorted(inner_env):
         val = inner_env[key]
@@ -220,68 +220,58 @@ def build_zero_gpu_capture_cmd(
     return argv, outer_env
 
 
-def _count_python_source_lines(dirs: Sequence[Path]) -> int:
-    """Count total source lines of `.py` files under `dirs` as a consistent scope baseline."""
-    total = 0
-    seen: set[Path] = set()
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        for py_file in sorted(d.rglob("*.py")):
-            resolved = py_file.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            try:
-                total += len(resolved.read_text(encoding="utf-8").splitlines())
-            except OSError:
-                continue
-    return total
-
-
 def write_sim_evaluator_request(
     bundle_dir: str | Path,
     *,
     runs: int,
-    nsys_ext: str = ".nsys-rep",
     metric_ids: tuple[str, ...] = DEFAULT_SIM_EVAL_METRICS,
-    repomix_line_count: int = 0,
-    include_code_diff: bool = True,
+    thread_matcher: str | None = None,
+    nsys_matcher: str | None = None,
 ) -> Path:
-    """Write a `sim_evaluator` `request.json` referencing `gt_0..N-1` and `sim_0..N-1`."""
+    """Write a prepared thread-keyed `sim_evaluator` `request.json` for `bundle_dir`.
+
+    When `sim_evaluator` is installed and raw `gt_i` / `sim_i` trace files exist in
+    `bundle_dir`, automatically extracts per-thread `(pid, tid)` features via
+    `sim_evaluator.discover_request_from_dir`. Otherwise writes a valid rev-3075
+    request skeleton ready to populate or evaluate via `sim-evaluator from-dir`.
+    """
     root = Path(bundle_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    use_code_diff = include_code_diff or ("executed_code_line_difference" in metric_ids)
+    req_path = root / "request.json"
+
+    try:
+        from sim_evaluator import discover_request_from_dir, write_request_json
+
+        result, spec, _mode = discover_request_from_dir(root, metric_ids=metric_ids)
+        return write_request_json(
+            req_path,
+            result=result,
+            spec=spec,
+            thread_matcher=thread_matcher,
+            nsys_matcher=nsys_matcher,
+        )
+    except Exception:
+        pass
+
     weights = [1.0 / len(metric_ids) for _ in metric_ids]
-
-    def _entry(prefix: str, idx: int) -> dict[str, Any]:
-        item: dict[str, Any] = {
-            "callwatch": {"relative_file_path": f"{prefix}_{idx}_cw.json"},
-            "nsys": {"relative_file_path": f"{prefix}_{idx}{nsys_ext}"},
-        }
-        if use_code_diff:
-            item["code_diff"] = {
-                "code_diff": "",
-                "repomix_line_count": repomix_line_count,
-            }
-        else:
-            item["no_code_diff"] = None
-        return item
-
+    empty_run: dict[str, Any] = {
+        "callwatch": {"thread_id2stack_sets": {}},
+        "nsys": {"row2timeline_data": {}},
+    }
     payload: dict[str, Any] = {
-        "extra_data_root_dir": ".",
-        "nsys_mode": "canonical_cuda",
-        "nsys_thread_name": "cuda_runtime",
         "spec": {
             "metric_ids": list(metric_ids),
             "weights": weights,
         },
         "result": {
-            "ground_truth": [_entry("gt", i) for i in range(runs)],
-            "simulated": [_entry("sim", i) for i in range(runs)],
+            "ground_truth": [dict(empty_run) for _ in range(runs)],
+            "simulated": [dict(empty_run) for _ in range(runs)],
         },
     }
-    req_path = root / "request.json"
+    if thread_matcher is not None:
+        payload["thread_matcher"] = thread_matcher
+    if nsys_matcher is not None:
+        payload["nsys_matcher"] = nsys_matcher
     req_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return req_path
 
@@ -313,17 +303,11 @@ def capture_sim_eval_bundle(cfg: SimEvalCaptureConfig) -> Path:
         if cfg.export_sqlite:
             _export_nsys_sqlite(cfg.nsys_bin, out_dir / f"sim_{idx}.nsys-rep")
 
-    nsys_ext = ".sqlite" if cfg.export_sqlite else ".nsys-rep"
-    line_count = (
-        cfg.repomix_line_count
-        if cfg.repomix_line_count is not None
-        else _count_python_source_lines(cfg.resolved_allowed_dirs())
-    )
     write_sim_evaluator_request(
         out_dir,
         runs=cfg.runs,
-        nsys_ext=nsys_ext,
-        repomix_line_count=line_count,
+        thread_matcher=cfg.thread_matcher,
+        nsys_matcher=cfg.nsys_matcher,
     )
     return out_dir
 
@@ -349,6 +333,8 @@ def evaluate_bundle_with_sim_evaluator(
     bundle_dir: str | Path,
     *,
     title: str = "Zero-GPU vs Real GPU",
+    thread_matcher: str | None = None,
+    nsys_matcher: str | None = None,
     export_perfetto: bool = True,
     zoom_start: int | None = None,
     zoom_count: int | None = None,
@@ -367,7 +353,12 @@ def evaluate_bundle_with_sim_evaluator(
         ) from exc
 
     root = Path(bundle_dir).resolve()
-    outcome = run_from_dir(root, save_request_path=root / "request.json")
+    outcome = run_from_dir(
+        root,
+        thread_matcher=thread_matcher,  # type: ignore[arg-type]
+        nsys_matcher=nsys_matcher,  # type: ignore[arg-type]
+        save_request_path=root / "request.json",
+    )
     md_text = format_report_markdown(outcome, title=title)
     (root / "report.md").write_text(md_text, encoding="utf-8")
     (root / "report.json").write_text(
@@ -431,6 +422,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--gpu-profile", default="h20", help="Simulated GPU hardware profile.")
     parser.add_argument("--num-gpus", type=int, default=1, help="Simulated GPU count.")
     parser.add_argument("--title", default="Zero-GPU vs Real GPU", help="Markdown report title.")
+    parser.add_argument(
+        "--thread-matcher",
+        default=None,
+        help="Optional ThreadMatcher name (e.g. MatchThreadByStackSet).",
+    )
+    parser.add_argument(
+        "--nsys-matcher",
+        default=None,
+        help="Optional ThreadMatcher override for nsys_structure_distance.",
+    )
     parser.add_argument("--capture-only", action="store_true", help="Skip invoking sim_evaluator.")
     parser.add_argument(
         "--no-export-sqlite",
@@ -461,6 +462,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpu_profile=args.gpu_profile,
         num_gpus=args.num_gpus,
         export_sqlite=not args.no_export_sqlite,
+        thread_matcher=args.thread_matcher,
+        nsys_matcher=args.nsys_matcher,
     )
     bundle = capture_sim_eval_bundle(cfg)
     if args.capture_only:
@@ -470,6 +473,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     result = evaluate_bundle_with_sim_evaluator(
         bundle,
         title=args.title,
+        thread_matcher=args.thread_matcher,
+        nsys_matcher=args.nsys_matcher,
         zoom_start=args.zoom_start,
         zoom_count=args.zoom_count,
     )

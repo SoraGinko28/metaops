@@ -242,7 +242,7 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
 ## 5. 接入 `sim_evaluator` 与开发测试
 
 - AI Agent 采集、评估与自动 Perfetto 截图指南见 [AGENTS.md](AGENTS.md)。
-- 一键完成 $N \ge 2$ 组 Real GPU vs Zero-GPU 采集并联动 [`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator) 输出 Markdown 报告与 Perfetto 双轨 Trace：
+- 一键完成 $N \ge 2$ 组 Real GPU vs Zero-GPU 采集并联动 [`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator) 按 `(pid, tid)` 双星型线程匹配输出三项通用过程距离报表与 Perfetto 双轨 Trace：
 
 ```bash
 python -m metaops.sim_eval_bridge /path/to/user_app/workload.py \
