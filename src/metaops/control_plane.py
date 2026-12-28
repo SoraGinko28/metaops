@@ -344,46 +344,40 @@ def _scan_cuda_tensors(
     *,
     allow_tiny_float: bool = False,
 ) -> tuple[bool, torch.device | None]:
-    """Return `(should_intercept, target_device)` for tensor-input control-plane ops."""
-    cuda_tensors: list[torch.Tensor] = []
-    total_cuda_bytes = 0
+    """Return `(should_intercept, target_device)` for tensor-input control-plane ops.
 
-    def _visit(obj: Any) -> bool:
-        nonlocal total_cuda_bytes
+    Implemented iteratively (no nested recursive closure) so failed scans never create a
+    CPython self-reference cycle that delays refcount release of autograd CUDA tensors.
+    """
+    target_dev: torch.device | None = None
+    total_cuda_bytes = 0
+    stack: list[Any] = list(args)
+    if kwargs:
+        stack.extend(kwargs.values())
+
+    while stack:
+        obj = stack.pop()
         if isinstance(obj, torch.Tensor):
             if type(obj) is not torch.Tensor:
-                return False
+                return False, None
             nb = int(obj.numel() * obj.element_size())
             if nb > max_bytes:
-                return False
+                return False, None
             if obj.is_cuda:
-                cuda_tensors.append(obj)
+                if obj.dtype not in _INTEGER_OR_BOOL_DTYPES:
+                    if not (allow_tiny_float and obj.numel() <= 8):
+                        return False, None
                 total_cuda_bytes += nb
                 if total_cuda_bytes > max_bytes:
-                    return False
-            return True
-        if isinstance(obj, (list, tuple)):
-            for item in obj:
-                if not _visit(item):
-                    return False
-        return True
+                    return False, None
+                if target_dev is None:
+                    target_dev = obj.device
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(obj)
 
-    for a in args:
-        if not _visit(a):
-            return False, None
-    if kwargs:
-        for v in kwargs.values():
-            if not _visit(v):
-                return False, None
-
-    if not cuda_tensors:
+    if target_dev is None:
         return False, None
-
-    all_int_bool = all(t.dtype in _INTEGER_OR_BOOL_DTYPES for t in cuda_tensors)
-    if not all_int_bool:
-        if not (allow_tiny_float and all(t.numel() <= 8 for t in cuda_tensors)):
-            return False, None
-    return True, cuda_tensors[0].device
+    return True, target_dev
 
 
 def _has_tensor_or_list_index(idx: Any) -> bool:
@@ -1159,6 +1153,7 @@ class ControlPlaneWrapperHandle:
         self.max_bytes = max_bytes
         self._saved_torch: dict[str, Any] = {}
         self._saved_tensor: dict[str, tuple[bool, Any]] = {}
+        self._saved_cacheable: dict[str, tuple[bool, Any]] = {}
         self._active = False
 
     def install(self) -> None:
@@ -1194,6 +1189,21 @@ class ControlPlaneWrapperHandle:
             if callable(orig):
                 self._saved_torch[name] = orig
                 setattr(torch, name, _wrap_torch_tensor_op(name, orig, max_bytes))
+
+        # Mark wrapped `torch.*` callables as cacheable in PyTorch's AOTAutogradCache so
+        # `@torch.compile` does not bypass AOTAutograd caching due to non-builtin wrappers.
+        try:
+            import torch._inductor.config as _inductor_cfg
+
+            cacheable = getattr(_inductor_cfg, "unsafe_marked_cacheable_functions", None)
+            if isinstance(cacheable, dict):
+                for name in self._saved_torch:
+                    fqn = f"torch.{name}"
+                    had_key = fqn in cacheable
+                    self._saved_cacheable[fqn] = (had_key, cacheable.get(fqn))
+                    cacheable[fqn] = "metaops_control_plane_v1"
+        except Exception:
+            pass
 
         def _patch_tensor(attr: str, fn: Any) -> None:
             had_own = attr in torch.Tensor.__dict__
@@ -1250,8 +1260,21 @@ class ControlPlaneWrapperHandle:
                     delattr(torch.Tensor, attr)
                 except AttributeError:
                     pass
+        try:
+            import torch._inductor.config as _inductor_cfg
+
+            cacheable = getattr(_inductor_cfg, "unsafe_marked_cacheable_functions", None)
+            if isinstance(cacheable, dict):
+                for fqn, (had_key, prev_val) in self._saved_cacheable.items():
+                    if had_key:
+                        cacheable[fqn] = prev_val
+                    else:
+                        cacheable.pop(fqn, None)
+        except Exception:
+            pass
         self._saved_torch.clear()
         self._saved_tensor.clear()
+        self._saved_cacheable.clear()
         self._active = False
 
 

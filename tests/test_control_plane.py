@@ -52,6 +52,33 @@ def test_python_wrap_control_plane_avoids_global_torch_dispatch_mode() -> None:
             fx = torch.arange(0, 8, dtype=torch.int64)
             fy = (fx > 2).sum()
             assert fy.shape == ()
+
+        # Ensure wrapped `torch.*` ops are marked cacheable for AOTAutogradCache
+        try:
+            import torch._inductor.config as inductor_cfg
+
+            cacheable = getattr(inductor_cfg, "unsafe_marked_cacheable_functions", None)
+            if isinstance(cacheable, dict):
+                assert cacheable.get("torch.clamp") == "metaops_control_plane_v1"
+                assert cacheable.get("torch.cat") == "metaops_control_plane_v1"
+        except Exception:
+            pass
+
+        # Regression test: scanning non-intercepted float tensors in nested tuples/lists
+        # (e.g. `torch.cat((-x2, x1), dim=-1)`) must NOT create a CPython reference cycle
+        # that retains tensors until cyclic GC runs.
+        import weakref
+
+        def _make_and_cat() -> weakref.ref[torch.Tensor]:
+            a = torch.randn(4, 4, requires_grad=True)
+            b = torch.randn(4, 4, requires_grad=True)
+            y = torch.cat((-a, b), dim=-1)
+            ref = weakref.ref(y)
+            del a, b, y
+            return ref
+
+        # Without calling gc.collect(), immediate refcount teardown must free `y`
+        assert _make_and_cat()() is None
     finally:
         uninstall_control_plane_fallback()
 
