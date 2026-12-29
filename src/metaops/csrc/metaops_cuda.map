@@ -67,12 +67,19 @@ libcudnn.so.9 {
 GLIBC_2.2.5 {
 };
 
+GLIBC_2.17 {
+};
+
 GLIBC_2.34 {
 };
 
 METAOPS_CUDA_1.0 {
     global:
         cuInit;
+        cuLibrary*;
+        cuKernel*;
+        cuLink*;
+        cuThread*;
         cuDriverGetVersion;
         cuDevice*;
         cuCtx*;
