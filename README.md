@@ -236,7 +236,7 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
      - 4x GEMM 合计：H20 `115.97 us` vs `metaops` `116.80 us`（**0.72% 误差**）
      - 单层逐算子合计：H20 `236.96 us` vs `metaops` `259.95 us`（**1.097x**）
 
-3. **未修改真实 `sglang 0.5.13` 零卡运行验证**：
+3. **未修改真实 `sglang 0.5.13` Zero-GPU 运行验证**：
    - 在 `CUDA_VISIBLE_DEVICES=""` 下直接导入 `sglang.srt.layers.layernorm.RMSNorm`、`sglang.srt.layers.activation.SiluAndMul` 及 `@triton.jit` 内核 `create_flashinfer_kv_indices_triton`，实测输出精确 `kv_indices` 与 `FakeTensor` 形状并输出对应 H20 校准耗时。
 
 4. **未修改真实 `miles` `FSDPTrainRayActor` 49.83 GB 全量 `Qwen3-4B` 对齐**：
@@ -253,13 +253,13 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
 
 ---
 
-## 5. 接入 `sim_evaluator` 与开发测试
+## 5. 接入 `exec_diff` 与开发测试
 
-- AI Agent 采集、评估与自动 Perfetto 截图指南见 [AGENTS.md](AGENTS.md)。
-- 一键完成 $N \ge 2$ 组 Real GPU vs Zero-GPU 采集并联动 [`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator) 按 `(pid, tid)` 双星型线程匹配输出三项通用过程距离报表与 Perfetto 双轨 Trace：
+- AI Agent 采集、对称 A/B 评估与自动 Perfetto 截图指南见 [AGENTS.md](AGENTS.md)。
+- 一键完成 $N \ge 2$ 组 A/B 对称采集并联动 [`cklxx/exec_diff`](https://github.com/cklxx/exec_diff) 按双星型线程匹配与整行一对一指派输出三项对称过程距离报表与 Perfetto 双轨 Trace：
 
 ```bash
-python -m metaops.sim_eval_bridge /path/to/user_app/workload.py \
+python -m metaops.exec_diff_bridge /path/to/user_app/workload.py \
   -o ./eval_bundle --runs 2 --gpu-id 0 --gpu-profile h20
 ```
 

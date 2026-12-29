@@ -3,15 +3,6 @@
 from __future__ import annotations
 
 from .config import ClockMode, MetaOpsConfig, get_config, is_meta_paused, pause_meta_modes, update_config
-from .cuda_interposer import (
-    CudaInterposerStats,
-    build_cuda_interposer,
-    cuda_interposer_env,
-    get_cuda_interposer_stats,
-    is_cuda_interposer_active,
-    reset_cuda_interposer_stats,
-    run_with_cuda_interposer,
-)
 from .cost_model import (
     HARDWARE_PROFILES,
     CalibrationProfile,
@@ -26,6 +17,25 @@ from .cost_model import (
     get_hardware_profile,
     load_builtin_calibration,
     tensor_nbytes,
+)
+from .cuda_interposer import (
+    CudaInterposerStats,
+    build_cuda_interposer,
+    cuda_interposer_env,
+    get_cuda_interposer_stats,
+    is_cuda_interposer_active,
+    reset_cuda_interposer_stats,
+    run_with_cuda_interposer,
+)
+from .exec_diff_bridge import (
+    DEFAULT_EXEC_DIFF_METRICS,
+    ExecDiffCaptureConfig,
+    build_group_a_capture_cmd,
+    build_group_b_capture_cmd,
+    capture_exec_diff_bundle,
+    evaluate_bundle_with_exec_diff,
+    validate_allowed_dirs,
+    write_exec_diff_request,
 )
 from .interceptors import (
     CudaToCpuFunctionMode,
@@ -50,7 +60,6 @@ from .interceptors import (
 )
 from .kernels import (
     ALL_KERNEL_LIBRARIES,
-    MFlashKVStats,
     MetaBatchDecodeWithPagedKVCacheWrapper,
     MetaBatchMLAPagedAttentionWrapper,
     MetaBatchPrefillWithPagedKVCacheWrapper,
@@ -61,6 +70,7 @@ from .kernels import (
     MetaMFlashKVClient,
     MetaNIXLAgent,
     MetaRMSNorm,
+    MFlashKVStats,
     meta_append_paged_kv_cache,
     meta_flash_attn_func,
     meta_flash_attn_kvpacked_func,
@@ -96,7 +106,6 @@ from .sim_eval_bridge import (
     build_zero_gpu_capture_cmd,
     capture_sim_eval_bundle,
     evaluate_bundle_with_sim_evaluator,
-    validate_allowed_dirs,
     write_sim_evaluator_request,
 )
 
@@ -104,14 +113,16 @@ __version__ = "0.2.0"
 
 __all__ = [
     "ALL_KERNEL_LIBRARIES",
+    "DEFAULT_EXEC_DIFF_METRICS",
+    "DEFAULT_SIM_EVAL_METRICS",
+    "HARDWARE_PROFILES",
     "CalibrationProfile",
     "CalibrationSample",
     "ClockMode",
     "CudaInterposerStats",
     "CudaToCpuFunctionMode",
-    "DEFAULT_SIM_EVAL_METRICS",
+    "ExecDiffCaptureConfig",
     "FakeScalarDispatchMode",
-    "HARDWARE_PROFILES",
     "HardwareProfile",
     "MFlashKVStats",
     "MetaBatchDecodeWithPagedKVCacheWrapper",
@@ -136,14 +147,18 @@ __all__ = [
     "SimulationClock",
     "__version__",
     "build_cuda_interposer",
+    "build_group_a_capture_cmd",
+    "build_group_b_capture_cmd",
     "build_real_gpu_capture_cmd",
     "build_simulation_clock",
     "build_zero_gpu_capture_cmd",
+    "capture_exec_diff_bundle",
     "capture_sim_eval_bundle",
     "compute_aten_op_cost",
     "cuda_interposer_env",
     "de_fake_tree",
     "dtype_name",
+    "evaluate_bundle_with_exec_diff",
     "evaluate_bundle_with_sim_evaluator",
     "get_active_clock",
     "get_config",
@@ -197,5 +212,6 @@ __all__ = [
     "tensor_nbytes",
     "update_config",
     "validate_allowed_dirs",
+    "write_exec_diff_request",
     "write_sim_evaluator_request",
 ]
