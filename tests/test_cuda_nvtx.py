@@ -102,7 +102,7 @@ def test_real_nsys_all_entries_ranges_and_returns(tmp_path):
         if n in ("metaops.driver", "metaops.runtime")
     }
     exports = subprocess.check_output(["nm", "-D", "--defined-only", str(shim)], text=True)
-    exports = {l.split()[-1].split("@")[0] for l in exports.splitlines()}
+    exports = {line.split()[-1].split("@")[0] for line in exports.splitlines()}
     exports = {
         n for n in exports if re.fullmatch(r"cuda[A-Z]\w*|cu[A-Z]\w*", n) and not n.startswith("cuFile")
     }
@@ -117,7 +117,7 @@ def test_real_nsys_all_entries_ranges_and_returns(tmp_path):
         last = 0
         for start, end, category, name, domain, sequence, value in db.execute(
             "select start,end,category,text,domainId,uint64Value,int64Value from NVTX_EVENTS "
-            "where (globalTid & 16777215)=? and category in (1,2,3) and eventType in (34,59,60) order by start,eventId",
+            "where (globalTid & 16777215)=? and category in (1,2,3) and eventType in (34,59,60) order by start,rowid",
             (thread["tid"],),
         ):
             if domain not in domains:

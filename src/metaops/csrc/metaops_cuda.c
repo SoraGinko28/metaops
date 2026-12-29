@@ -65,6 +65,11 @@ typedef struct HwSpec {
     int l2_cache_bytes;
 } HwSpec;
 
+static const HwSpec HW_V100 = {
+    "v100", "Tesla V100-SXM2-32GB", 7, 0, 80,
+    (size_t)32768 * 1024ULL * 1024ULL,
+    900.0, 125.0, 125.0, 15.7, 300.0, 16.0, 6 * 1024 * 1024
+};
 static const HwSpec HW_H20 = {
     "h20", "NVIDIA H20", 9, 0, 78,
     (size_t)97871 * 1024ULL * 1024ULL,
@@ -265,7 +270,8 @@ static void init_interposer(void) {
     g_hw = HW_H20;
     const char *prof = getenv("METAOPS_CUDA_PROFILE");
     if (prof) {
-        if (strcasecmp(prof, "h100") == 0) g_hw = HW_H100;
+        if (strcasecmp(prof, "v100") == 0) g_hw = HW_V100;
+        else if (strcasecmp(prof, "h100") == 0) g_hw = HW_H100;
         else if (strcasecmp(prof, "h200") == 0) g_hw = HW_H200;
         else if (strcasecmp(prof, "b200") == 0) g_hw = HW_B200;
     }

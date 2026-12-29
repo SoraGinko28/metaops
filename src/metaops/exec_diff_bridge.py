@@ -200,7 +200,8 @@ def build_group_b_capture_cmd(
     inner_env["METAOPS_CUDA_NVTX"] = "1"
     inner_env.pop("CUDA_VISIBLE_DEVICES", None)
 
-    env_assignments: list[str] = ["env", "-u", "CUDA_VISIBLE_DEVICES"]
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    env_assignments: list[str] = [env_bin, "-u", "CUDA_VISIBLE_DEVICES"]
     for key in sorted(inner_env):
         val = inner_env[key]
         if outer_env.get(key) != val or key in (

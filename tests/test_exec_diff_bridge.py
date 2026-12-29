@@ -72,9 +72,10 @@ def test_build_group_a_and_b_commands_isolate_ld_preload(tmp_path: Path) -> None
     assert b_argv[:4] == ["nsys", "profile", "-t", "nvtx"]
     assert str(out_dir.resolve() / "b_0") in b_argv
     assert str(out_dir.resolve() / "b_0_cw.json") in b_argv
-    env_idx = b_argv.index("env")
+    env_idx = next(i for i, tok in enumerate(b_argv) if tok == "env" or tok.endswith("/env"))
     cw_idx = b_argv.index("-m")
     assert env_idx < cw_idx
+    assert b_argv[env_idx].endswith("/env") or b_argv[env_idx] == "env"
     env_tokens = b_argv[env_idx + 1 : cw_idx]
     assert any(tok == f"LD_PRELOAD={fake_so.resolve()}" for tok in env_tokens)
     assert "METAOPS_CUDA_NVTX=1" in env_tokens
@@ -105,3 +106,50 @@ def test_write_exec_diff_request_symmetric_schema(tmp_path: Path) -> None:
     assert "thread_id2stack_sets" in a0["callwatch"]
     assert "row2timeline_data" in a0["nsys"]
     assert "ground_truth" not in data["result"]
+
+
+def test_evaluate_bundle_with_exec_diff_and_perfetto_jsonl(tmp_path: Path) -> None:
+    pytest.importorskip("exec_diff")
+    from metaops.exec_diff_bridge import evaluate_bundle_with_exec_diff
+
+    for prefix in ("a_0", "a_1", "b_0", "b_1"):
+        cw_payload = {
+            "format": "callwatch/1",
+            "pid": 1000,
+            "hits": [
+                {
+                    "index": 1,
+                    "count": 1,
+                    "frames": [{"function": "main"}, {"function": "train_step"}],
+                },
+                {
+                    "index": 2,
+                    "count": 1,
+                    "frames": [{"function": "main"}, {"function": "backward"}],
+                },
+            ],
+        }
+        (tmp_path / f"{prefix}_cw.json").write_text(json.dumps(cw_payload), encoding="utf-8")
+        jsonl_lines = [
+            json.dumps({"t_us": 10.0, "dur_us": 5.0, "api": "cudaMalloc", "stream": "cuda_runtime"}),
+            json.dumps({"t_us": 30.0, "dur_us": 12.0, "api": "cudaLaunchKernel", "stream": "cuda_runtime"}),
+            json.dumps({"t_us": 60.0, "dur_us": 8.0, "api": "cudaDeviceSynchronize", "stream": "cuda_runtime"}),
+        ]
+        (tmp_path / f"{prefix}.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+    res = evaluate_bundle_with_exec_diff(
+        tmp_path,
+        title="Unit Test Perfetto",
+        export_perfetto=True,
+        zoom_start=0,
+        zoom_count=2,
+    )
+    assert res["is_ok"] is True
+    assert Path(res["report_md"]).is_file()
+    assert Path(res["report_json"]).is_file()
+    assert "perfetto_full" in res
+    assert Path(res["perfetto_full"]["output_path"]).is_file()
+    assert res["perfetto_full"]["a_events"] == 3
+    assert "perfetto_zoom" in res
+    assert Path(res["perfetto_zoom"]["output_path"]).is_file()
+    assert res["perfetto_zoom"]["a_events"] == 2

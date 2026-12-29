@@ -108,6 +108,7 @@ import os
 import sys
 
 PROFILES = {
+    "v100": ("Tesla V100-SXM2-32GB", 32768, "7.0"),
     "h20": ("NVIDIA H20", 97871, "9.0"),
     "h100": ("NVIDIA H100 80GB HBM3", 81920, "9.0"),
     "h200": ("NVIDIA H200 SXM 141GB", 144384, "9.0"),

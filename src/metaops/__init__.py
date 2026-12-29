@@ -27,16 +27,6 @@ from .cuda_interposer import (
     reset_cuda_interposer_stats,
     run_with_cuda_interposer,
 )
-from .exec_diff_bridge import (
-    DEFAULT_EXEC_DIFF_METRICS,
-    ExecDiffCaptureConfig,
-    build_group_a_capture_cmd,
-    build_group_b_capture_cmd,
-    capture_exec_diff_bundle,
-    evaluate_bundle_with_exec_diff,
-    validate_allowed_dirs,
-    write_exec_diff_request,
-)
 from .interceptors import (
     CudaToCpuFunctionMode,
     FakeScalarDispatchMode,
@@ -99,15 +89,36 @@ from .kernels import (
     register_builtin_triton_meta_kernels,
 )
 from .runtime import MetaOperatorRuntime, MetaOpsRuntime, install_meta_compute_hooks
-from .sim_eval_bridge import (
-    DEFAULT_SIM_EVAL_METRICS,
-    SimEvalCaptureConfig,
-    build_real_gpu_capture_cmd,
-    build_zero_gpu_capture_cmd,
-    capture_sim_eval_bundle,
-    evaluate_bundle_with_sim_evaluator,
-    write_sim_evaluator_request,
-)
+
+_LAZY_BRIDGE_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_EXEC_DIFF_METRICS": ("exec_diff_bridge", "DEFAULT_EXEC_DIFF_METRICS"),
+    "ExecDiffCaptureConfig": ("exec_diff_bridge", "ExecDiffCaptureConfig"),
+    "build_group_a_capture_cmd": ("exec_diff_bridge", "build_group_a_capture_cmd"),
+    "build_group_b_capture_cmd": ("exec_diff_bridge", "build_group_b_capture_cmd"),
+    "capture_exec_diff_bundle": ("exec_diff_bridge", "capture_exec_diff_bundle"),
+    "evaluate_bundle_with_exec_diff": ("exec_diff_bridge", "evaluate_bundle_with_exec_diff"),
+    "validate_allowed_dirs": ("exec_diff_bridge", "validate_allowed_dirs"),
+    "write_exec_diff_request": ("exec_diff_bridge", "write_exec_diff_request"),
+    "DEFAULT_SIM_EVAL_METRICS": ("sim_eval_bridge", "DEFAULT_SIM_EVAL_METRICS"),
+    "SimEvalCaptureConfig": ("sim_eval_bridge", "SimEvalCaptureConfig"),
+    "build_real_gpu_capture_cmd": ("sim_eval_bridge", "build_real_gpu_capture_cmd"),
+    "build_zero_gpu_capture_cmd": ("sim_eval_bridge", "build_zero_gpu_capture_cmd"),
+    "capture_sim_eval_bundle": ("sim_eval_bridge", "capture_sim_eval_bundle"),
+    "evaluate_bundle_with_sim_evaluator": ("sim_eval_bridge", "evaluate_bundle_with_sim_evaluator"),
+    "write_sim_evaluator_request": ("sim_eval_bridge", "write_sim_evaluator_request"),
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_BRIDGE_EXPORTS:
+        import importlib
+
+        mod_name, attr_name = _LAZY_BRIDGE_EXPORTS[name]
+        mod = importlib.import_module(f".{mod_name}", __name__)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __version__ = "0.2.0"
 

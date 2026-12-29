@@ -361,6 +361,11 @@ def test_custom_meta_op_registry_with_cost() -> None:
 
 
 def test_multirank_fsdp2_dcp_and_2d_mesh_on_cpu(tmp_path: Path) -> None:
+    import pytest
+    import torch.distributed.fsdp as _fsdp
+
+    if not hasattr(_fsdp, "fully_shard"):
+        pytest.skip("torch.distributed.fsdp.fully_shard requires PyTorch >= 2.6")
     script = tmp_path / "worker_fsdp2_dcp.py"
     ckpt_dir = tmp_path / "dcp_out"
     script.write_text(
