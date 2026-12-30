@@ -11,6 +11,7 @@ typedef struct MetaOpsEvent {
 } MetaOpsEvent;
 
 int metaops_tcp_enabled(void);
+void metaops_clock_child(void);
 int metaops_elapsed(float *, MetaOpsEvent *, MetaOpsEvent *);
 int metaops_record(MetaOpsEvent *, void *);
 int metaops_wait_event(void *, MetaOpsEvent *);

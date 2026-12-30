@@ -171,6 +171,14 @@ METAOPS_API(CUresult, cuMemcpyAsync, 1, (CUdeviceptr dst, CUdeviceptr src, size_
     if (!metaops_tcp_enabled()) return 801;
     return metaops_impl_cudaMemcpyAsync((void *)(uintptr_t)dst, (void *)(uintptr_t)src, bytes, 4, stream);
 }
+METAOPS_API(CUresult, cuMemcpyHtoDAsync_v2, 1, (CUdeviceptr dst, const void *src, size_t bytes, void *stream),
+            (dst, src, bytes, stream)) {
+    return metaops_impl_cudaMemcpyAsync((void *)(uintptr_t)dst, src, bytes, 1, stream);
+}
+METAOPS_API(CUresult, cuMemcpyDtoHAsync_v2, 1, (void *dst, CUdeviceptr src, size_t bytes, void *stream),
+            (dst, src, bytes, stream)) {
+    return metaops_impl_cudaMemcpyAsync(dst, (const void *)(uintptr_t)src, bytes, 2, stream);
+}
 METAOPS_API(CUresult, cuMemcpyDtoDAsync_v2, 1, (CUdeviceptr dst, CUdeviceptr src, size_t bytes, void *stream),
             (dst, src, bytes, stream)) {
     if (!metaops_tcp_enabled()) return 801;
@@ -342,7 +350,11 @@ static void *vendor_driver_symbol(const char *name) {
         return (void *)cuMemcpy2DAsync_v2;
     if (!strcmp(name, "cuMemcpyAsync"))
         return (void *)cuMemcpyAsync;
-    if (!strcmp(name, "cuMemcpyDtoDAsync_v2"))
+    if (!strcmp(name, "cuMemcpyHtoDAsync") || !strcmp(name, "cuMemcpyHtoDAsync_v2"))
+        return (void *)cuMemcpyHtoDAsync_v2;
+    if (!strcmp(name, "cuMemcpyDtoHAsync") || !strcmp(name, "cuMemcpyDtoHAsync_v2"))
+        return (void *)cuMemcpyDtoHAsync_v2;
+    if (!strcmp(name, "cuMemcpyDtoDAsync") || !strcmp(name, "cuMemcpyDtoDAsync_v2"))
         return (void *)cuMemcpyDtoDAsync_v2;
     if (!strcmp(name, "cuMemcpyDtoH_v2"))
         return (void *)cuMemcpyDtoH_v2;

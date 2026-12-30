@@ -119,7 +119,8 @@ int metaops_apply_range(void *dst, const void *src, size_t n, int value) {
 }
 int metaops_control(const void *src, size_t n, int dtype) {
     if (!n) return 0;
-    if (n > METAOPS_CTRL_MAX && dtype >= 6) return 0;
+    // No FP8 host arithmetic. Carry timing only, even for small FP8 buffers.
+    if (dtype >= 10 || (n > METAOPS_CTRL_MAX && dtype >= 6)) return 0;
     pthread_mutex_lock(&g_state_mu);
     VAlloc *idx;
     int sv = alloc_validate_range_locked(src, n, &idx);

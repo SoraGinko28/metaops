@@ -1071,7 +1071,7 @@ METAOPS_API(cudaError_t, cudaMemsetAsync, 2,
 }
 
 int metaops_cuda_is_host_accessible(const void *ptr, size_t nbytes) {
-    if (!ptr || nbytes == 0) return 0;
+    if (!ptr || nbytes == 0 || metaops_tcp_enabled()) return 0;
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
     VAlloc *a = find_alloc_containing_locked(ptr);
@@ -1396,6 +1396,9 @@ static void record_kernel_launch(double est_us) {
 
 static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_t sharedMem, void **args) {
     (void)sharedMem;
+    // In async mode only the validated control decoder may inspect argv.
+    // Timing estimates based on a name fragment use grid geometry instead.
+    if (metaops_tcp_enabled()) args = NULL;
     double gx = (double)(g.x ? g.x : 1);
     double gy = (double)(g.y ? g.y : 1);
     double gz = (double)(g.z ? g.z : 1);
@@ -1992,7 +1995,8 @@ static int unsupported_driver_call(void) {
 
 static void *lookup_driver_symbol(const char *sym) {
     if (!sym) return NULL;
-    if (g_vendor_driver) {
+    if (g_vendor_driver || !strncmp(sym, "cuEvent", 7) || !strncmp(sym, "cuStream", 8) ||
+        !strncmp(sym, "cuMemcpy", 8) || !strncmp(sym, "cuMemset", 8)) {
         void *fn = vendor_driver_symbol(sym);
         if (fn) return fn;
     }
@@ -2111,7 +2115,8 @@ typedef struct MetaLtLayout {
     uint64_t rows;
     uint64_t cols;
     int64_t ld;
-    int batch_count;
+    int batch_count, order;
+    int64_t batch_stride;
     int nonstandard;
 } MetaLtLayout;
 
@@ -2417,7 +2422,11 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatrixLayoutSetAttribute,
     if (layout && buf && attr == 5 && sizeInBytes >= sizeof(int)) { /* CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5 */
         ((MetaLtLayout *)layout)->batch_count = *(const int *)buf;
     } else if (layout) {
-        ((MetaLtLayout *)layout)->nonstandard = 1;
+        MetaLtLayout *l = layout;
+        l->nonstandard = 1;
+        if (attr == 1 && buf && sizeInBytes == sizeof(int)) memcpy(&l->order, buf, sizeof(int));
+        if (attr == 6 && buf && sizeInBytes == sizeof(int64_t))
+            memcpy(&l->batch_stride, buf, sizeof(int64_t));
     }
     return 0;
 }
@@ -2575,8 +2584,15 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmul,
         (!algo || lt_read_plan(algo, &plan))) {
         init_gemm_workspace(&g, algo ? &plan : NULL, A, B, C, D, workspace, workspaceSizeInBytes, stream);
     }
-    if (metaops_tcp_enabled() && ld && !ld->nonstandard && batch == 1 && virtual_gemm(stream, D, m, n, ld->ld, 0, 1, ld->cuda_dtype))
-        return 13;
+    if (metaops_tcp_enabled() && ld && D && m > 0 && n > 0) {
+        int64_t rows = ld->order == 1 ? n : m, cols = ld->order == 1 ? m : n;
+        // Packed orders have no ordinary leading dimension. Model the
+        // logical output span instead of skipping the write altogether.
+        int64_t pitch = ld->order > 1 || ld->ld < rows ? rows : ld->ld;
+        int64_t stride = ld->batch_stride;
+        if (batch > 1 && !stride && __builtin_mul_overflow(pitch, cols, &stride)) return 13;
+        if (virtual_gemm(stream, D, rows, cols, pitch, stride, batch, ld->cuda_dtype)) return 13;
+    }
     record_cublas_gemm(stream, m, n, k, batch, dt);
     return 0;
 }
@@ -3065,7 +3081,7 @@ static int async_nccl(ncclComm_t comm, void *stream, int kind, const void *src, 
                       size_t count, int dtype, int op, int peer) {
     int rank, n;
     size_t bytes;
-    if (async_validate(stream, 0) || metaops_info(comm, &rank, &n) || dtype < 0 || dtype > 9 || peer < 0 || peer >= n ||
+    if (async_validate(stream, 0) || metaops_info(comm, &rank, &n) || dtype < 0 || dtype > 11 || peer < 0 || peer >= n ||
         (kind <= RECV && peer == rank) || __builtin_mul_overflow(count, nccl_dtype_bytes(dtype), &bytes) ||
         bytes > SIZE_MAX / (size_t)n ||
         (bytes && !src && kind != RECV && (rank == peer || (kind != BROADCAST && kind != SCATTER))) ||
@@ -3762,6 +3778,10 @@ METAOPS_LIBRARY(ncclResult_t, ncclRecv,
  * -------------------------------------------------------------------------- */
 
 typedef int cudnnStatus_t;
+typedef struct {
+    int64_t uid;
+    size_t bytes;
+} DnnOutput;
 typedef struct MetaCudnnDesc {
     int desc_type;
     int64_t dims[8];
@@ -3769,9 +3789,107 @@ typedef struct MetaCudnnDesc {
     int64_t workspace_size;
     union ConvState *ws;
     int rejected;
+    int dtype, has_uid, num_strides;
+    int64_t uid, strides[8];
+    DnnOutput *outputs;
+    size_t num_outputs, binding_count[2];
+    void *binding[2];
 } MetaCudnnDesc;
 
 #include "metaops_conv_workspace.h"
+
+// Execution plans outlive graph descriptors. Copy only output UIDs and
+// extents, and resolve addresses from the current variant pack at execute.
+static size_t dnn_tensor_span(const MetaCudnnDesc *d) {
+    if (!d->num_dims || !d->has_uid) return 0;
+    size_t width;
+    switch (d->dtype) {
+        case 0: case 4: width = 4; break;
+        case 1: case 10: width = 8; break;
+        case 2: case 9: width = 2; break;
+        case 3: case 6: case 11: case 12: case 13: width = 1; break;
+        default: return 0;
+    }
+    size_t span = width;
+    for (int i = d->num_dims - 1; i >= 0; i--) {
+        if (d->dims[i] < 1) return 0;
+        size_t stride = span;
+        if (d->num_strides) {
+            if (d->num_strides != d->num_dims || d->strides[i] < 0 ||
+                __builtin_mul_overflow(width, d->strides[i], &stride)) return 0;
+        }
+        size_t extra;
+        if (__builtin_mul_overflow(stride, d->dims[i] - 1, &extra) ||
+            __builtin_add_overflow(span, extra, &span)) return 0;
+    }
+    return span;
+}
+static int dnn_outputs(MetaCudnnDesc *d, const DnnOutput *outputs, size_t n) {
+    if (!n) return 0;
+    if (n > SIZE_MAX / sizeof(*outputs) - d->num_outputs) return 1;
+    DnnOutput *p = reallocarray(d->outputs, d->num_outputs + n, sizeof(*p));
+    if (!p) return 1;
+    d->outputs = p;
+    memcpy(p + d->num_outputs, outputs, n * sizeof(*p));
+    d->num_outputs += n;
+    return 0;
+}
+static int dnn_async_attribute(MetaCudnnDesc *d, int id, int type, int64_t n, const void *src) {
+    if (d->desc_type == WS_TENSOR) {
+        if (id == 901 && type == WS_DTYPE && n == 1) memcpy(&d->dtype, src, sizeof(int));
+        if (id == 906 && type == WS_I64 && n == 1) {
+            memcpy(&d->uid, src, sizeof(d->uid));
+            d->has_uid = 1;
+        }
+        if (id == 903 && type == WS_I64 && n <= 8) {
+            memcpy(d->strides, src, n * sizeof(int64_t));
+            d->num_strides = n;
+        }
+    }
+    if (d->desc_type == WS_PACK &&
+        ((id == 1000 && type == WS_I64) || (id == 1001 && type == WS_PTR))) {
+        int slot = id - 1000;
+        void *p = reallocarray(d->binding[slot], n, sizeof(uint64_t));
+        if (!p) return 1;
+        d->binding[slot] = memcpy(p, src, n * sizeof(uint64_t));
+        d->binding_count[slot] = n;
+    }
+    if (type != WS_DESC) return 0;
+    const MetaCudnnDesc *const *children = src;
+    switch (id) {
+    case 201: case 300: case 401: case 801: case 1300: // graph -> plan
+        d->num_outputs = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const MetaCudnnDesc *c = children[i];
+            if (c && c != d && dnn_outputs(d, c->outputs, c->num_outputs)) return 1;
+        }
+        break;
+    case 705: case 710: case 715: // convolution
+    case 753: case 756: case 1522: case 1611: // pointwise, matmul, reduction
+    case 2013: case 2109: // normalization
+    case 2803: case 2804: case 2859: case 2860: case 2861: // attention
+        for (int64_t i = 0; i < n; ++i) {
+            const MetaCudnnDesc *t = children[i];
+            if (!t || t->desc_type != WS_TENSOR) continue;
+            DnnOutput output = {t->uid, dnn_tensor_span(t)};
+            if (output.bytes && dnn_outputs(d, &output, 1)) return 1;
+        }
+        break;
+    }
+    return 0;
+}
+static int virtual_dnn(void *stream, const MetaCudnnDesc *plan, const MetaCudnnDesc *pack) {
+    if (plan && pack && pack->binding_count[0] == pack->binding_count[1]) {
+        const int64_t *ids = pack->binding[0];
+        void *const *ptrs = pack->binding[1];
+        for (size_t i = 0; i < plan->num_outputs; i++)
+            for (size_t j = 0; j < pack->binding_count[0]; j++)
+                if (ids[j] == plan->outputs[i].uid && ptrs[j] &&
+                    metaops_dev_range_classify(ptrs[j], plan->outputs[i].bytes) &&
+                    metaops_range(stream, ptrs[j], NULL, plan->outputs[i].bytes, -1)) return 1;
+    }
+    return metaops_cuda_compute(stream, 25.0);
+}
 
 static int64_t estimate_sdpa_bwd_workspace(const MetaCudnnDesc *q) {
     if (!q || q->num_dims < 4) return 256;
@@ -3835,7 +3953,13 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendCreateDescriptor,
 METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendDestroyDescriptor,
     (void *desc), (desc)) {
     record_api_call("cudnnBackendDestroyDescriptor");
-    if (desc) free(((MetaCudnnDesc *)desc)->ws);
+    if (desc) {
+        MetaCudnnDesc *d = desc;
+        free(d->ws);
+        free(d->outputs);
+        free(d->binding[0]);
+        free(d->binding[1]);
+    }
     free(desc);
     return 0;
 }
@@ -3846,6 +3970,8 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendSetAttribute,
         !conv_attribute(d, attrName, attrType, elemCount, arrayOfElements))
         d->rejected = 1;
     if (!d || !arrayOfElements || elemCount <= 0) return 0;
+    if (metaops_tcp_enabled() && dnn_async_attribute(d, attrName, attrType, elemCount, arrayOfElements))
+        return 2;
     if (attrName == 902 && attrType == 3 && elemCount <= 8) {
         /* CUDNN_ATTR_TENSOR_DIMENSIONS = 902 */
         d->num_dims = (int)elemCount;
@@ -3920,6 +4046,10 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendGetAttribute,
             if (arr[0] && d) {
                 MetaCudnnDesc *result = arr[0];
                 result->workspace_size = d->workspace_size;
+                if (metaops_tcp_enabled() && result != d) {
+                    result->num_outputs = 0;
+                    if (dnn_outputs(result, d->outputs, d->num_outputs)) return 2;
+                }
                 if (attrName == 202)
                     conv_heuristic_result(result, d);
             }
@@ -3956,6 +4086,8 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendExecute,
     record_api_call("cudnnBackendExecute");
     init_conv_workspace(handle, executionPlan, variantPack);
     record_kernel_launch(25.0);
+    if (metaops_tcp_enabled() &&
+        virtual_dnn(handle ? ((ConvHandle *)handle)->stream : NULL, executionPlan, variantPack)) return 2;
     return 0;
 }
 

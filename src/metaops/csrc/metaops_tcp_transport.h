@@ -10,13 +10,15 @@ typedef struct Request {
     void *dst;
     size_t bytes;
     int kind, peer, dtype, reduction;
-    uint64_t seq;
+    uint64_t seq, comm_uid, generation;
+    int global_peer;
     struct Request *next;
     void *state;
     double ready, start, finish;
     int remote, done;
 } Request;
 int metaops_start(void);
+int metaops_open_trace(const char *path);
 void metaops_notify(void);
 int metaops_uid(void *);
 void *metaops_connect(const void *, int, int, int);

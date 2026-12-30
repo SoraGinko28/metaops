@@ -2,7 +2,6 @@
 #include <math.h>
 static unsigned rails;
 static double rdma_bw, rdma_alpha, nv_bw, nv_alpha, tx_free_us, rx_free_us;
-static Request *tx_owner, *coll_owner;
 static int eager, local_estimate;
 static double parameter(const char *key, double fallback, int allow_zero) {
     const char *v = getenv(key);
@@ -28,7 +27,7 @@ static int network_init(void) {
     return (rails != 1 && rails != 2 && rails != 4 && rails != 8) ||
            strcmp(getenv("METAOPS_NIC_MODEL") ?: "static_share", "static_share") ||
            (!eager && strcmp(p, "rendezvous")) ||
-           (!local_estimate && strcmp(m, "causal") && strcmp(m, "strict"));
+           (!local_estimate && strcmp(m, "causal"));
 }
 static int global(MetaOpsComm *c, int i) {
     return c->peers[i].endpoint.global_rank;
@@ -54,11 +53,24 @@ static double duration(Request *r) {
     }
     double payload = r->bytes / (1000 * bw);
     if (r->kind <= RECV) return alpha + payload;
+    if (c->n <= 1) return 0;
+    if (r->kind == REDUCE || r->kind == BROADCAST) return (c->n - 1) * alpha + payload;
+    // AllGather, ReduceScatter and AllToAll specify bytes per rank.
     int rounds = (c->n - 1) * (r->kind == ALLREDUCE ? 2 : 1);
-    if (r->kind == ALLREDUCE || r->kind == REDUCE || r->kind == BROADCAST) payload /= c->n;
+    if (r->kind == ALLREDUCE) payload /= c->n;
     return rounds * (alpha + payload);
 }
+static double nic_ready(const Request *r) {
+    if (!r->remote) return 0;
+    if (r->kind == SEND) return tx_free_us;
+    if (r->kind == RECV) return rx_free_us;
+    return fmax(tx_free_us, rx_free_us);
+}
 static void settle(Request *r, double start) {
+    // Votes and offers are snapshots. Another stream may have used the link
+    // since publication. Reserve the local lanes atomically on progress.
+    if (r->kind != RECV || !eager) start = fmax(start, r->ready);
+    start = fmax(start, nic_ready(r));
     r->start = start;
     r->finish = start + duration(r);
     if (r->remote) {

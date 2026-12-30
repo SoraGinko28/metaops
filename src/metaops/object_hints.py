@@ -1,15 +1,10 @@
-"""Opt-in padding for CUDA object gathers on the asynchronous transport.
-
-Keep the serialized length on the tensor itself through resize_(). The only
-address-based action is a FIFO memset submitted just before the collective.
-No global address registry and no role cleanup on Python scope exit.
-"""
+"""Preserve serialized object copies and clear resized padding in FIFO order."""
 
 import os
 
 
 def install_object_hints():
-    """Call once before using distributed object collectives."""
+    """Install once before distributed object collectives on the async transport."""
     if os.getenv("METAOPS_NCCL_TRANSPORT") != "async_tcp":
         return
     import ctypes as c
@@ -18,32 +13,50 @@ def install_object_hints():
     import torch
     import torch.distributed.distributed_c10d as c10d
 
-    if getattr(c10d.all_gather, "_metaops_padding", False):
-        return
+    runtime = c.CDLL(None)
+    control = getattr(runtime, "metaops_cuda_h2d_control", None)
     serialize = c10d._object_to_tensor
-    gather = c10d.all_gather
-    clear = c.CDLL(None).cudaMemsetAsync
-    clear.argtypes = [c.c_void_p, c.c_int, c.c_size_t, c.c_void_p]
 
     @wraps(serialize)
     def sized(*args, **kwargs):
-        tensor, size = serialize(*args, **kwargs)
-        if tensor.is_cuda and tensor.dtype == torch.uint8 and tensor.is_contiguous():
+        # _object_to_tensor performs the H2D before returning its byte tensor.
+        previous = control(1) if control else None
+        try:
+            tensor, size = serialize(*args, **kwargs)
+        finally:
+            if control:
+                control(previous)
+        if tensor.dtype == torch.uint8 and tensor.is_contiguous():
             tensor._metaops_serialized_bytes = tensor.numel()
         return tensor, size
 
-    @wraps(gather)
-    def padded(tensor_list, tensor, *args, **kwargs):
-        length = getattr(tensor, "_metaops_serialized_bytes", None)
-        if length is not None:
-            del tensor._metaops_serialized_bytes
-            if tensor.is_cuda and tensor.dtype == torch.uint8 and tensor.is_contiguous():
+    def wrap_gather(gather, input_name):
+        @wraps(gather)
+        def padded(*args, **kwargs):
+            tensor = args[1] if len(args) > 1 else kwargs.get(input_name)
+            length = getattr(tensor, "_metaops_serialized_bytes", None)
+            if length is not None:
+                del tensor._metaops_serialized_bytes
                 extra = tensor.numel() - length
-                stream = torch.cuda.current_stream(tensor.device).cuda_stream
-                if extra > 0 and clear(tensor.data_ptr() + length, 0, extra, stream):
-                    raise RuntimeError("cannot enqueue object padding")
-        return gather(tensor_list, tensor, *args, **kwargs)
+                if extra > 0 and tensor.dtype == torch.uint8 and tensor.is_contiguous():
+                    if tensor.is_cuda:
+                        clear = runtime.cudaMemsetAsync
+                        clear.argtypes = [c.c_void_p, c.c_int, c.c_size_t, c.c_void_p]
+                        stream = torch.cuda.current_stream(tensor.device).cuda_stream
+                        if clear(tensor.data_ptr() + length, 0, extra, stream):
+                            raise RuntimeError("cannot enqueue object padding")
+                    else:
+                        tensor.narrow(0, length, extra).zero_()
+            return gather(*args, **kwargs)
 
-    padded._metaops_padding = True
-    c10d._object_to_tensor = sized
-    c10d.all_gather = padded
+        padded._metaops_padding = True
+        return padded
+
+    if not getattr(serialize, "_metaops_padding", False):
+        sized._metaops_padding = True
+        c10d._object_to_tensor = sized
+    for name in ("all_gather", "all_gather_single", "all_gather_into_tensor"):
+        gather = getattr(c10d, name, None)
+        if gather and not getattr(gather, "_metaops_padding", False):
+            input_name = "tensor" if name == "all_gather" else "input_tensor"
+            setattr(c10d, name, wrap_gather(gather, input_name))

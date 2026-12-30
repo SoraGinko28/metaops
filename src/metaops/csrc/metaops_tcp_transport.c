@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -98,7 +99,7 @@ struct MetaOpsComm {
     int rank, n, started, announced;
     atomic_int failed, closing;
     atomic_uint pending;
-    uint64_t submitted, completed, generation;
+    uint64_t submitted, generation;
     Queue inbox;
     Peer *peers;
 };
@@ -115,8 +116,7 @@ static uintptr_t next_handle = 4096;
 static atomic_int ready_links;
 static unsigned virtual_width;
 
-// Serialize descriptor creation/retirement with fork. The child never enters
-// this engine again, so it needs neither unlock nor pthread reinitialization.
+// Serialize descriptor creation/retirement with fork, including nested forks.
 static pthread_mutex_t fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static int descriptors[65536];
 static volatile sig_atomic_t invalid;
@@ -129,7 +129,12 @@ static void parent(void) {
 static void child(void) {
     invalid = 1;
     for (size_t i = 0; i < sizeof(descriptors) / sizeof(*descriptors); ++i)
-        if (descriptors[i]) close(descriptors[i] - 1);
+        if (descriptors[i]) {
+            close(descriptors[i] - 1);
+            descriptors[i] = 0;
+        }
+    metaops_clock_child();
+    pthread_mutex_unlock(&fd_mu);
 }
 int metaops_forked(void) {
     return invalid;
@@ -158,7 +163,18 @@ static void untrack(int fd) {
 }
 static int accept_client(void) {
     prepare();
-    int fd = track(accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    int fd;
+    do {
+        fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    fd = track(fd);
+    parent();
+    return fd;
+}
+int metaops_open_trace(const char *path) {
+    if (metaops_start()) return -1;
+    prepare();
+    int fd = track(open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
     parent();
     return fd;
 }
@@ -615,11 +631,12 @@ static void tick(void) {
             advance_split(c);
             continue;
         }
-        if (!c->active && millis() - c->created > timeout_ms) fail(c, "bootstrap_timeout");
-        if (!atomic_load(&c->failed)) bootstrap(c);
+        int closing = atomic_load(&c->closing) && !atomic_load(&c->pending);
+        if (!closing && !c->active && millis() - c->created > timeout_ms) fail(c, "bootstrap_timeout");
+        if (!closing && !atomic_load(&c->failed)) bootstrap(c);
         if (c->exchange) booting = 1;
         advance_split(c);
-        if (atomic_load(&c->failed) || (c->active && atomic_load(&c->closing) && !atomic_load(&c->pending))) {
+        if (atomic_load(&c->failed) || closing) {
             c->announced = 1;
             changed = 1;
             for (int i = 0; i < c->n; i++)
@@ -978,8 +995,6 @@ void metaops_retire(Request *r) {
     // Host-side group cancellation can retire unpublished requests. Only
     // progress creates transfer state and may touch the NIC reservations.
     if (s) {
-        if (tx_owner == r) tx_owner = NULL;
-        if (coll_owner == r) coll_owner = NULL;
         granted -= s->grants;
         scratch -= s->allocated;
         free(s->slots);
@@ -989,10 +1004,7 @@ void metaops_retire(Request *r) {
 static Header message(Request *r, int type, int dst) {
     Header h = header(r->comm, type, dst);
     h.ready = r->ready;
-    h.budget = r->remote ? (r->kind == SEND   ? tx_free_us
-                            : r->kind == RECV ? rx_free_us
-                                              : fmax(tx_free_us, rx_free_us))
-                         : 0;
+    h.budget = nic_ready(r);
     if (type == ACK) h.budget = r->start;
     h.seq = r->seq;
     h.total_bytes = r->bytes;
@@ -1032,8 +1044,15 @@ static int mixed_vote(Request *r) {
 static size_t chunk(Request *r) {
     State *s = r->state;
     if (r->kind == ALLREDUCE && s->mode >= 4) return r->dtype == 8 ? 8 : r->dtype == 7 ? 4 : 2;
-    size_t left = r->bytes - ((State *)r->state)->offset;
-    return left > CHUNK ? CHUNK : left;
+    size_t left = r->bytes - s->offset;
+    size_t limit = CHUNK;
+    if (r->kind > RECV) {
+        // Leave capacity for concurrent collectives on other streams. The
+        // endpoint table bound guarantees at least one aligned element.
+        size_t share = (PAYLOAD_LIMIT / 4) / (size_t)(r->comm->n + 1);
+        if (share < limit) limit = share < 8 ? 8 : share & ~(size_t)7;
+    }
+    return left > limit ? limit : left;
 }
 static int p2p(Request *r, State *s) {
     MetaOpsComm *c = r->comm;
@@ -1065,17 +1084,14 @@ static int p2p(Request *r, State *s) {
                 free(match);
                 s->timing = 1;
             }
-            if (tx_owner || coll_owner) return 0;
             int sent = post(r, OFFER, i, 0, NULL, 0);
             if (sent != 1) return sent;
-            tx_owner = r;
             s->timing = 2;
         }
         Frame *ack = take(&c->inbox, ACK, i, r->seq);
         // The terminal ACK doubles as the per-direction CREDIT_RETURN.
         if (ack) {
             settle(r, ack->h.budget);
-            if (tx_owner == r) tx_owner = NULL;
             free(ack);
             p->inflight--;
             return 1;
@@ -1115,7 +1131,6 @@ static int p2p(Request *r, State *s) {
                 if (sent != 1) return sent;
                 s->timing = 1;
             }
-            if (coll_owner) return 0;
             Frame *offer = take(&c->inbox, OFFER, i, r->seq);
             if (!offer) return 0;
             s->maximum = fmax(offer->h.ready, fmax(offer->h.budget, rx_free_us));
@@ -1183,28 +1198,33 @@ static int combine(Request *r, State *s, size_t len) {
             return -1;
     return 0;
 }
+// A voted request can be retried without voting or settling its clock again.
+static int reserve_scratch(Request *r, State *s) {
+    if (s->slots) return 1;
+    size_t need = chunk(r) * (r->comm->n + 1);
+    if (need > PAYLOAD_LIMIT - scratch) return 0;
+    if (!(s->slots = malloc(need))) return -1;
+    scratch += need;
+    peak(&peak_scratch, scratch);
+    s->allocated = need;
+    return 1;
+}
 // All members exchange signatures and votes before any payload is pulled.
 // A receiver grants one chunk per contributing peer. Snapshot all outgoing
 // slices before applying the round, including for in-place reductions.
 static int collective(Request *r, State *s) {
     MetaOpsComm *c = r->comm;
     int me = c->rank, n = c->n;
-    if (c->completed + 1 != r->seq) return 0;
     if (n == 1) {
         // Singleton groups are identities, including mixed gradient buckets.
         // Preserve each interval exactly without converting it to control.
         if (r->src != r->dst && metaops_apply_range(r->dst, r->src, r->bytes, 0)) return -1;
         settle(r, r->ready);
-        c->completed++;
         changed = 1;
         return 1;
     }
     if (!s->posted) {
-        if (r->remote) {
-            if (tx_owner || coll_owner) return 0;
-            coll_owner = r;
-        }
-        s->maximum = r->remote ? fmax(r->ready, fmax(tx_free_us, rx_free_us)) : r->ready;
+        s->maximum = r->ready;
         if (r->bytes > SIZE_MAX / n) return -1;
         s->mode = source(r, me) ? metaops_control(r->src, r->bytes * (split_input(r) ? n : 1), r->dtype) : 0;
         if (getenv("METAOPS_TCP_TRACE"))
@@ -1261,23 +1281,17 @@ static int collective(Request *r, State *s) {
         if (s->mode == 3) return fail(c, "mixed tensor/control collective");
         if (s->mode == 2) s->mode = 0;
         settle(r, s->maximum);
-        if (coll_owner == r) coll_owner = NULL;
         s->voted = 1;
         if (!s->mode || !r->bytes) {
             if (r->bytes && target(r, me) &&
                 metaops_apply_range(r->dst, NULL, r->bytes * (split_output(r) ? n : 1), -1))
                 return -1;
-            c->completed++;
             changed = 1;
             return 1;
         }
-        if (chunk(r) > PAYLOAD_LIMIT / (size_t)(n + 1)) return -1;
-        size_t need = chunk(r) * (n + 1);
-        if (need > PAYLOAD_LIMIT - scratch || !(s->slots = malloc(need))) return -1;
-        scratch += need;
-        peak(&peak_scratch, scratch);
-        s->allocated = need;
     }
+    int reserved = reserve_scratch(r, s);
+    if (reserved != 1) return reserved;
     size_t len = chunk(r);
     if (s->mode >= 4 && !(s->mode & (4 << (s->offset / len)))) {
         if (metaops_apply_range((char *)r->dst + s->offset, NULL, len, -1)) return -1;
@@ -1356,7 +1370,6 @@ next_chunk:
     s->allocated = 0;
     free(s->slots);
     s->slots = NULL;
-    c->completed++;
     return 1;
 }
 int metaops_transfer(Request *r) {
@@ -1379,6 +1392,9 @@ int metaops_transfer(Request *r) {
     }
     if (!c->active) return 0;
     if (!s->posted) {
+        r->comm_uid = c->root.comm_uid;
+        r->generation = c->generation;
+        r->global_peer = r->kind <= RECV ? global(c, r->peer) : -1;
         unsigned node = global(c, c->rank) / virtual_width;
         if (r->kind <= RECV)
             r->remote = node != global(c, r->peer) / virtual_width;

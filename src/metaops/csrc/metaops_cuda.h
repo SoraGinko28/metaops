@@ -42,6 +42,7 @@ double metaops_cuda_get_sim_us(void);
 
 /* Optional asynchronous transport and virtual timeline. */
 int metaops_cuda_compute(void *stream, double duration_us);
+int metaops_cuda_h2d_control(int enabled);
 int metaops_cuda_h2d_tensor(void *dst, size_t bytes, void *stream);
 void metaops_cuda_context(int step, int microbatch, int checkpoint, int phase);
 double metaops_cuda_frontier(void);

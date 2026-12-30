@@ -536,7 +536,10 @@ def cuda_interposer_env(
         env["METAOPS_CUDA_API_LOG"] = str(api_log_path)
     if trace_log_path is not None:
         env["METAOPS_CUDA_TRACE_LOG"] = str(trace_log_path)
-    if control_plane_cpu:
+    if env.get("METAOPS_NCCL_TRANSPORT") == "async_tcp":
+        # Direct CPU accesses bypass both stream ordering and the validity map.
+        env.pop("METAOPS_CUDA_CONTROL_PLANE_CPU", None)
+    elif control_plane_cpu:
         env["METAOPS_CUDA_CONTROL_PLANE_CPU"] = "1"
         hook_dir = Path(__file__).resolve().parent / "_blackbox_hook"
         if hook_dir.is_dir():

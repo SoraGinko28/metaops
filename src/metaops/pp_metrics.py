@@ -94,23 +94,34 @@ def critical_exposure(ranks):
     by_end = defaultdict(list)
     shared = defaultdict(set)
     work = []
+    identities = []
     for r, events in ranks.items():
         for e in events:
             if not e["dur_us"]:
                 continue
             a, b = interval(e)
-            item = (b, a, r, e["kind"])
+            item = (b, a, r, e["kind"], len(identities))
+            # Sequence numbers belong to a communicator generation and, for
+            # P2P, a directed global rank pair. Legacy traces stay rank-local.
+            key = None
+            if e["kind"] in COMM and e.get("comm_uid"):
+                endpoints = ()
+                if e["kind"] in P2P:
+                    peer = e.get("peer", -1)
+                    endpoints = (r, peer) if e["kind"] == "Send" else (peer, r)
+                seq = e.get("seq", (round(a, 4), round(b, 4)))
+                key = (e["comm_uid"], e.get("generation"), seq, endpoints)
+                shared[key].add(r)
+            identities.append(key)
             work.append(item)
             by_end[r, round(b, 4)].append(item)
-            if e["kind"] in COMM:
-                shared[round(a, 4), round(b, 4)].add(r)
     item = max(work)
     exposed = 0
     while item:
-        b, a, r, kind = item
+        b, a, r, kind, index = item
         if kind in P2P:
             exposed += b - a - intersection(compute[r], [(a, b)])
-        peers = shared[round(a, 4), round(b, 4)] if kind in COMM else [r]
+        peers = shared.get(identities[index], (r,))
         item = max(
             (
                 x

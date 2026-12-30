@@ -340,6 +340,15 @@ int metaops_device_sync(void) {
     return rc;
 }
 
+// cudaMemcpy has no dtype. Only explicitly scoped object/control copies
+// may stage large buffers. Return the old value so nested scopes restore it.
+static _Thread_local int control_h2d;
+int metaops_cuda_h2d_control(int enabled) {
+    int previous = control_h2d;
+    control_h2d = !!enabled;
+    return previous;
+}
+
 int metaops_h2d(void *s, void *dst, const void *src, size_t bytes) {
     if (!src || !dst) return 1;
     if (bytes <= METAOPS_CTRL_MAX) {
@@ -350,6 +359,7 @@ int metaops_h2d(void *s, void *dst, const void *src, size_t bytes) {
         memcpy(op->staging, src, bytes);
         return enqueue(s, op, NULL);
     }
+    if (!control_h2d) return metaops_cuda_h2d_tensor(dst, bytes, s);
     const char *env = getenv("METAOPS_H2D_STAGING_BUDGET_MIB");
     size_t limit = env ? strtoul(env, NULL, 10) : 64;
     if (!limit || limit > SIZE_MAX >> 20) return 1;
@@ -597,7 +607,7 @@ static int advance(Op *op, int error) {
                          : r->kind == RECV ? "Recv"
                                            : "Collective",
                          (uintptr_t)r->stream, r->start, r->finish, r->bytes, 0,
-                         r->remote ? "RDMA" : "NVLink");
+                         r->remote ? "RDMA" : "NVLink", r);
                 }
             }
             if (r->done < 0) {
@@ -630,7 +640,7 @@ int metaops_progress_once(void) {
         op->done->finish_us = s->tail_us = end;
         if (state != SUCCESS || op->kind == COMPUTE)
             emit(op->ctx, state != SUCCESS ? "Error" : "Compute", (uintptr_t)s->handle, op->ready, end, 0,
-                 state != SUCCESS, "device");
+                 state != SUCCESS, "device", NULL);
         if (!s->error && state != SUCCESS)
             fprintf(stderr, "metaops FIFO failed kind=%d bytes=%zu stream=%p\n", op->kind, op->bytes,
                     s->handle);

@@ -8,13 +8,15 @@ only participates in subgroups. The default listener binds to loopback.
 metaops build-cuda-shim --out-dir ./build --soname-shims
 mkdir -p ./trace
 METAOPS_NCCL_TRANSPORT=async_tcp METAOPS_SIM_TRACE_DIR="$PWD/trace" \
-  metaops cuda-run --lib-path ./build/libmetaops_cuda.so --no-control-plane-cpu -- \
+  metaops cuda-run --lib-path ./build/libmetaops_cuda.so -- \
   torchrun --standalone --nproc-per-node=2 workload.py
 ```
 
 The switch is read once. Without it, the existing shared-memory path, automatic
 multi-node selection and `METAOPS_NCCL_TCP=1` star transport retain their
-selection rules. All ranks must use the same transport and build. The shim
+selection rules. The launcher disables direct CPU access to CUDA tensors in
+async mode so host reads cannot bypass pending writes. All ranks must use
+the same transport and build. The shim
 still uses the selected CUDA Runtime ABI and the usual NVTX public API ranges.
 
 ## Stream and event completion
@@ -29,15 +31,18 @@ work. Destroying a stream retires the handle after its queue drains.
 The outermost NCCL group end publishes a marker on each participating stream.
 All predecessors must complete before group members can progress together.
 A receive followed by its matching send on the same FIFO outside a group
-can time out. Use separate streams or group the pair. Host-to-device copies
-stage their input. Device-to-host copies wait for the queued read, including
+can time out. Use separate streams or group the pair.
+Device-to-host copies wait for the queued read, including
 the asynchronous API. Async free follows the stream.
 
 A control launch copies the supported argument fields before returning.
 An idle stream may execute immediately. A separate worker handles delayed
 reductions, top-k, scatter fill, elementwise operations, direct copies and
 concatenation. These decoders depend on the kernel name and argument layout.
-Other launches contribute estimated time without computing tensor values.
+A launch with an unknown signature contributes estimated time without
+reading its argument list. A recognized launch with virtual inputs or an
+unsupported size invalidates known output ranges and retains modeled time.
+Neither case marks the stream as failed.
 
 ## Process transport
 
@@ -49,10 +54,12 @@ including partial frames. An eventfd wakes it when a producer submits work.
 
 Frames identify the epoch, incarnation, communicator, generation, direction,
 peer and sequence. Descriptors use credits. Receivers grant payloads in
-chunks of at most 256 KiB. The payload queue budget is 64 MiB. A broken
+chunks of at most 256 KiB. Collective chunks also fit all rank slots and a
+reduction result into the 64 MiB scratch budget. Voted requests retry when
+scratch is busy. The payload queue budget is 64 MiB. A broken
 connection fails dependent communicators and wakes event and stream waiters.
-After fork, the child closes inherited transport descriptors and rejects
-engine operations. Use exec to start a fresh rank.
+After fork, the child closes the inherited transport and trace descriptors,
+clears the descriptor table and rejects engine operations. Use exec to start a fresh rank.
 
 Split exchanges colors and keys across the parent. Negative colors opt out.
 Equal keys retain parent order. Scalable initialization checks a digest of
@@ -68,7 +75,8 @@ read bytes. Role describes whether communication must carry them.
 | Operation | Validity | Role |
 | --- | --- | --- |
 | New allocation or gap | Unknown | Unknown |
-| Host write or control result | Real | Control |
+| Small or explicit control write | Real | Control |
+| Ordinary host write over 64 KiB | Virtual | Tensor |
 | Byte memset | Fill | Unknown |
 | Modeled tensor output | Virtual | Tensor |
 | Device copy | Source snapshot | Source role |
@@ -80,14 +88,23 @@ retains its previous state until overwritten. Use
 without copying host bytes. Dense GEMM outputs preserve leading-dimension
 padding. Host reads return zero for virtual bytes and gaps.
 
-Large floating payloads above 64 KiB use notifications. Integer control
+Host-to-device copies of at most 64 KiB snapshot the host bytes. Larger
+copies normally enqueue a virtual write without reading host memory. CUDA
+copies carry no dtype. For a large integer control buffer, save the previous
+value returned by `metaops_cuda_h2d_control(1)`, submit the copy, then call
+`metaops_cuda_h2d_control(previous)` on the same thread. Only these explicit
+large copies use the staging budget. A copy may wait for budget to drain.
+
+Floating payloads above 64 KiB use notifications. Both one-byte FP8 types
+always use notifications and skip host arithmetic. Integer control
 objects can span multiple chunks. A small floating AllReduce may mix up to
 29 lanes when every rank agrees on the control mask. Conflicts fail the
 communicator. For PyTorch object gathers, call
 `metaops.object_hints.install_object_hints()` after importing the module.
-It records the serialized length on the tensor and clears resized padding
-on the current stream before the gather. This optional adapter depends on
-PyTorch's private serialization helper.
+It scopes the serializer's host copies as control writes, records the length
+on the tensor and clears resized padding on the current stream. It handles
+`all_gather`, `all_gather_single` and `all_gather_into_tensor` when present.
+This optional adapter depends on PyTorch's private serialization helper.
 
 ## Virtual time and traces
 
@@ -97,14 +114,37 @@ the recorded finish. A successful host wait advances the calling thread's
 a new stream. Query never advances it. Read it with `metaops_cuda_frontier()`.
 The existing aggregate statistics are separate from this critical path.
 
-Causal collectives exchange readiness and link reservations before adding
-the modeled rounds. Rendezvous P2P waits for both endpoints. Virtual node
+Causal collectives exchange readiness and snapshots of link availability.
+Offers, votes and payloads can progress on independent streams. At settlement
+the local clock takes the maximum of the exchanged bounds and the current
+availability of every required NIC direction. No request owns a NIC while
+waiting for a network reply. In `local_estimate` mode, collective timing
+uses only the local bounds. Both modes still exchange the control data.
+
+Rendezvous P2P waits for both endpoints. Virtual node
 and local slot are the quotient and remainder of global rank divided by
 GPUs per node. A slot uses its index modulo NIC count. Static sharing divides
 each NIC's bandwidth equally among its assigned slots. Remote transfers
 use the slower endpoint quota and separate transmit and receive clocks.
 For eight GPUs and two 40 GB/s NICs, each GPU gets 10 GB/s. A 1 MB transfer
 with 5 us latency takes 105 us regardless of process placement.
+
+For `N > 1`, let `alpha` be latency in microseconds and `B` the effective
+bandwidth in decimal GB/s. Define `P = S / (1000 * B)` in microseconds.
+For AllGather, ReduceScatter and AllToAll, `S` is the full buffer size in
+bytes, equal to `N` times the per-rank slice. For the other operations it
+is the message size in bytes.
+
+| Operation | Duration in microseconds |
+| --- | --- |
+| Send or Recv | `alpha + P` |
+| Broadcast or Reduce | `(N - 1) * alpha + P` |
+| AllReduce | `2 * (N - 1) * alpha + 2 * ((N - 1) / N) * P` |
+| AllGather, ReduceScatter or AllToAll | `(N - 1) * alpha + ((N - 1) / N) * P` |
+
+Collective duration is zero for `N <= 1`. A broadcast root transmits the
+full message and a reduction root receives it. With two ranks, 10 GB/s,
+5 us latency and 1 MB, each operation therefore takes 105 us.
 
 Call `metaops_cuda_context(step, microbatch, checkpoint, phase)` before
 submitting each schedule segment. The process-wide context is captured at
@@ -119,7 +159,10 @@ python -m metaops.pp_metrics ./trace --warmup 3 --steady 10 --tp 1 --perfetto me
 
 The report uses milliseconds. Perfetto events use microseconds. Missing
 steps and mixed time modes fail validation. Exposed P2P is an estimate
-based on matching communication intervals and zero-slack predecessors.
+based on zero-slack predecessors. Communication edges use `comm_uid`,
+`generation` and `seq`. Send and Recv also identify the directed pair by
+global rank and `peer`. Other events use `peer = -1`. Traces without a
+communicator ID only contribute rank-local predecessors.
 
 ## Settings
 
@@ -136,7 +179,7 @@ based on matching communication intervals and zero-slack predecessors.
 | `METAOPS_VIRTUAL_GPUS_PER_NODE` | 8 | Virtual node width |
 | `METAOPS_NICS_PER_NODE` | 8 | 1, 2, 4 or 8 rails |
 | `METAOPS_NIC_MODEL` | static_share | Fixed bandwidth quotas |
-| `METAOPS_COLL_MODE` | causal | Also accepts strict or local_estimate |
+| `METAOPS_COLL_MODE` | causal | Also accepts local_estimate |
 | `METAOPS_P2P_MODEL` | rendezvous | Also accepts eager |
 | `METAOPS_RDMA_GBPS` | 50 | Decimal GB/s per rail |
 | `METAOPS_RDMA_ALPHA_US` | 5 | Remote latency |

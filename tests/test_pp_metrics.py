@@ -109,22 +109,107 @@ def test_object_padding_is_one_shot_and_stream_ordered(monkeypatch):
         events.append(args)
         return 0
 
-    def gather(outputs, value):
-        assert value is tensor
+    def gather(outputs, value=None, **kwargs):
+        assert (value or kwargs.get("input_tensor") or kwargs["tensor"]) is tensor
         events.append("gather")
 
     monkeypatch.setattr(c10d, "_object_to_tensor", lambda: (tensor, 3))
-    monkeypatch.setattr(c10d, "all_gather", gather)
+    inputs = {
+        "all_gather": "tensor",
+        "all_gather_single": "input_tensor",
+        "all_gather_into_tensor": "input_tensor",
+    }
+    for name in inputs:
+        monkeypatch.setattr(c10d, name, gather, raising=False)
     monkeypatch.delenv("METAOPS_NCCL_TRANSPORT", raising=False)
     install_object_hints()
     assert c10d.all_gather is gather
     monkeypatch.setenv("METAOPS_NCCL_TRANSPORT", "async_tcp")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=9))
-    monkeypatch.setattr(ctypes, "CDLL", lambda _: SimpleNamespace(cudaMemsetAsync=clear))
+    scope = []
+
+    def control(enabled):
+        previous = scope[-1] if scope else 0
+        scope.append(enabled)
+        return previous
+
+    runtime = SimpleNamespace(cudaMemsetAsync=clear, metaops_cuda_h2d_control=control)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: runtime)
     install_object_hints()
     install_object_hints()
-    value, _ = c10d._object_to_tensor()
-    value.numel = lambda: 10
-    c10d.all_gather([], value)
-    c10d.all_gather([], value)
-    assert events == [(103, 0, 7, 9), "gather", "gather"]
+    for name, keyword in inputs.items():
+        tensor.numel = lambda: 3
+        value, _ = c10d._object_to_tensor()
+        assert scope == [1, 0]
+        scope.clear()
+        value.numel = lambda: 10
+        getattr(c10d, name)([], **{keyword: value})
+        getattr(c10d, name)([], value)
+        assert events == [(103, 0, 7, 9), "gather", "gather"]
+        events.clear()
+
+
+def test_replica_edges_use_communicator_direction_and_peer():
+    def event(kind, start, duration, uid, peer=-1):
+        return {"kind": kind, "start_us": start, "dur_us": duration, "comm_uid": uid, "peer": peer}
+
+    for kind in ("Collective", "Recv"):
+        last = event(kind, 10, 5, "a", 1 if kind == "Recv" else -1)
+        actual = event("Send" if kind == "Recv" else kind, 10, 5, "a", 0 if kind == "Recv" else -1)
+        unrelated = event(kind, 10, 5, "b", 3 if kind == "Recv" else -1)
+        ranks = {
+            0: [last, event("Compute", 15, 5, "")],
+            1: [event("Recv", 0, 10, "up", 4), actual],
+            2: [event("Compute", 9, 1, ""), unrelated],
+            3: [event("Compute", 8, 2, ""), event("Send", 10, 5, "a", 2)],
+        }
+        assert critical_exposure(ranks) == (0.015 if kind == "Recv" else 0.01)
+
+
+def _object_worker(rank, rendezvous):
+    import os
+
+    import torch
+    import torch.distributed as dist
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from metaops.object_hints import install_object_hints
+
+    os.environ["METAOPS_NCCL_TRANSPORT"] = "async_tcp"
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
+    cleared = []
+
+    class ObservePadding(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.zero_.default and args[0].dtype == torch.uint8:
+                cleared.append(args[0].numel())
+            return func(*args, **(kwargs or {}))
+
+    try:
+        install_object_hints()
+        install_object_hints()
+        values = ["a", "a" * 101]
+        result = [None, None]
+        with ObservePadding():
+            dist.all_gather_object(result, values[rank])
+        assert result == values
+        assert cleared == ([] if rank else [100]), cleared
+    finally:
+        dist.destroy_process_group()
+
+
+def test_real_object_gather_padding(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_object_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)
+
+
+def test_async_disables_control_plane(tmp_path):
+    from metaops.cuda_interposer import cuda_interposer_env
+
+    env = cuda_interposer_env(
+        lib_path=tmp_path / "shim.so",
+        base_env={"METAOPS_NCCL_TRANSPORT": "async_tcp", "METAOPS_CUDA_CONTROL_PLANE_CPU": "1"},
+    )
+    assert env.get("METAOPS_CUDA_CONTROL_PLANE_CPU") != "1"
+    assert "_blackbox_hook" not in env.get("PYTHONPATH", "")
