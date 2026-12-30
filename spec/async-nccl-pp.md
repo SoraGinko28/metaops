@@ -129,6 +129,13 @@ use the slower endpoint quota and separate transmit and receive clocks.
 For eight GPUs and two 40 GB/s NICs, each GPU gets 10 GB/s. A 1 MB transfer
 with 5 us latency takes 105 us regardless of process placement.
 
+Concurrent remote sends can leave a small offset between rank clocks.
+For example, a middle 1F1B stage can send forward and backward at once.
+The second receiver may settle at `[0, 105]` us using the published `OFFER`
+snapshot while the sender serializes that transfer at `[105, 210]` us on
+its local `tx_free_us`. This approximation affects virtual time only.
+Payloads and operation ordering are unchanged.
+
 For `N > 1`, let `alpha` be latency in microseconds and `B` the effective
 bandwidth in decimal GB/s. Define `P = S / (1000 * B)` in microseconds.
 For AllGather, ReduceScatter and AllToAll, `S` is the full buffer size in

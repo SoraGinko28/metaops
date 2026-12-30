@@ -1,6 +1,7 @@
-"""Linux CPU tests for the opt-in FIFO and process transport.
+"""Linux tests for the opt-in FIFO and process transport.
 
-Each rank starts with a fresh ELF loader and uses the public C ABI only.
+Each rank starts with a fresh ELF loader. The C ABI tests run on CPU CI.
+The NCCL integration test also requires a CUDA-built PyTorch wheel.
 """
 
 import ctypes as C
@@ -200,11 +201,11 @@ class Dim(C.Structure):
     _fields_ = [(i, C.c_uint) for i in "xyz"]
 
 
-def launch(name, s, *args):
+def launch(name, s, *args, rows=1):
     fn = ptr(0x12340)
     lib.__cudaRegisterFunction(None, fn, None, name.encode(), 0, None, None, None, None, None)
     argv = (ptr * len(args))(*(C.addressof(a) for a in args))
-    check(lib.cudaLaunchKernel(fn, Dim(1, 1, 1), Dim(1, 1, 1), argv, Z(0), s))
+    check(lib.cudaLaunchKernel(fn, Dim(1, rows, 1), Dim(1, 1, 1), argv, Z(0), s))
     for a in args:
         C.memset(B(a), 0xDB, C.sizeof(a))
     C.memset(argv, 0, C.sizeof(argv))
@@ -967,6 +968,206 @@ def large_weights():
     assert read(dst, 65536, s) == b"x" * 65536
 
 
+# Linux PyTorch 2.16 CUDA registration names. Keep these independent of the
+# matcher so a truncated symbol or an incorrect substitution fails the test.
+REDUCE = "_ZN2at6native13reduce_kernelILi512ELi1ENS0_8ReduceOpIlNS0_14func_wrapper_tI"
+SUM = REDUCE + "lZNS0_11sum_functorIlllEclERNS_14TensorIteratorEEUlllE_EEjlLi4ELi4EEEEEvT1_"
+MAXIMUM = REDUCE + "lNS0_13MaxNanFunctorIlEEEEjlLi4ELi4EEEEEvT1_"
+MINIMUM = REDUCE + "lNS0_13MinNanFunctorIlEEEEjlLi4ELi4EEEEEvT1_"
+LOGICAL = "ERNS_14TensorIteratorEENKUlvE_clEvENKUlvE2_clEvEUlblE_EEjbLi4ELi4EEEEEvT1_"
+ANY = REDUCE + "bZZZNS0_14or_kernel_cuda" + LOGICAL
+ALL = REDUCE + "bZZZNS0_15and_kernel_cuda" + LOGICAL
+TOPK = (
+    "_ZN2at6native6sbtopk10gatherTopKIljLi1ELb0EEEvNS_4cuda6detail10TensorInfoIKT_T0_"
+    "EES8_S8_bS8_S8_NS5_IS6_S8_EES8_NS5_IlS8_EES8_PS6_"
+)
+SCATTER = (
+    "_ZN2at6native34_scatter_gather_elementwise_kernelILi128ELi8EZNS0_34_cuda_scatter_fill_internal_kernel"
+    "INS0_10OpaqueTypeILi8EEElEclINS0_12TensorAssignEEEvRNS_14TensorIteratorES4_lllRKT_EUliE_EEviT1_"
+)
+COMPARE = (
+    "_ZN2at6native29vectorized_elementwise_kernelILi8EZNS0_21compare_scalar_kernelIlEEvRNS_"
+    "18TensorIteratorBaseENS0_50_GLOBAL__N__30bf7ff7_17_CompareKernels_cu_8f1b29aa6OpTypeET_"
+    "EUllE_St5arrayIPcLm2EELb0EEEviT0_T1_"
+)
+CAT = "_ZN2at6native40_GLOBAL__N__f1f992fe_8_Shape_cu_49f7391c"
+VECTORIZED = (
+    CAT + "30CatArrayBatchedCopy_vectorizedINS1_10OpaqueTypeILj8EEEjLi1ELi128ELi1ELi16ELi2EEEv"
+    "PcNS1_25CatArrInputTensorMetadataIT_T0_XT2_EXT3_EEENS1_16TensorSizeStrideIS8_Lj4EEEiS8_"
+)
+CONTIG = (
+    CAT + "26CatArrayBatchedCopy_contigINS1_10OpaqueTypeILj1EEEjLi1ELi128ELi1EEEv"
+    "PT_NS1_25CatArrInputTensorMetadataIS5_T0_XT2_EXT3_EEENS1_16TensorSizeStrideIS8_Lj4EEEiS8_"
+)
+ALIGNED = (
+    CAT.replace("f1f992fe", "ab01cdef") + "35CatArrayBatchedCopy_alignedK_contigINS1_10OpaqueTypeILj8EEE"
+    "jLi1ELi128ELi1ELi16EEEvPT_NS1_25CatArrInputTensorMetadataIS5_T0_XT2_EXT3_EEENS1_16TensorSizeStrideIS8_Lj4EEEiS8_"
+)
+
+
+def launch_guarded(name, s, *args, rows=1):
+    """Place each by-value payload immediately before an inaccessible page."""
+    import mmap
+
+    page = mmap.PAGESIZE
+    with mmap.mmap(-1, 2 * len(args) * page) as region:
+        base = C.addressof(C.c_char.from_buffer(region))
+        guarded = []
+        for i, arg in enumerate(args):
+            end = base + (2 * i + 1) * page
+            check(lib.mprotect(ptr(end), Z(page), 0))
+            size = C.sizeof(arg)
+            assert size <= page
+            C.memmove(end - size, B(arg), size)
+            guarded.append((C.c_ubyte * size).from_address(end - size))
+        launch(name, s, *guarded, rows=rows)
+
+
+def aten_reduce():
+    import struct
+
+    pack = struct.pack_into
+    s, x, dst = stream(), alloc(32), alloc(16)
+    Long = C.c_int64
+
+    def reduce(name, expected, dtype=Long, data=(3, 9, 1, 7), output=None, jit=False):
+        source = (dtype * len(data))(*data)
+        copy(x, source, C.sizeof(source), 1, s)
+        output = output or dtype
+        width = C.sizeof(output)
+        # ReduceOp has an empty functor before the identity. ReduceJitOp starts at the identity.
+        config = max(4, width if jit else 2 * width)
+        base = (config + 64 + 404 + 504 + 7) & ~7
+        op = C.create_string_buffer(base + 64)
+        if jit:
+            pack({Long: "q", Int: "i", C.c_float: "f", C.c_double: "d"}[dtype], op, 0, 1)
+        pack("16i", op, config, width, len(data), 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1)
+        pack("ii", op, config + 64, 1, len(data))
+        pack("i", op, config + 368, C.sizeof(dtype))
+        pack("QQ", op, base, x.value, dst.value)
+        pack("B", op, base + 57, 1)
+        pack("i", op, base + 60, 1)
+        before = read(dst, 16, s)
+        launch_guarded(name, s, op)
+        result = read(dst, 16, s)
+        assert result == bytes(output(expected)) + before[width:], (name, result, expected)
+
+    # Reuse the same dirty allocation, including the bytes beyond a bool output.
+    check(lib.cudaMemsetAsync(dst, 0x5A, Z(16), s))
+    reduce(SUM, 20)
+    reduce(MAXIMUM, 9)
+    reduce(MINIMUM, 1)
+    reduce(ANY, True, output=C.c_bool)
+    reduce(ALL, False, data=(3, 0, 1, 7), output=C.c_bool)
+    reduce(ALL, True, output=C.c_bool)
+    reduce(ANY, False, data=(0, 0, 0, 0), output=C.c_bool)
+    reduce("reduction_prod_kernel", 189, jit=True)
+    # CUDA Jiterator uses the plain C symbol above. Also cover compiled products.
+    reduce(SUM.replace("11sum_functor", "12prod_functor"), 42, data=(1, 2, 3, 7))
+    product = REDUCE + "lZZZNS0_16prod_kernel_cuda" + LOGICAL.replace("EUlblE_EEjb", "EUlllE_EEjl")
+    reduce(product, 189)
+    for code, dtype in (("i", Int), ("f", C.c_float), ("d", C.c_double), ("h", C.c_uint8), ("b", C.c_bool)):
+        name = MAXIMUM.replace("Il", "I" + code).replace("jlLi", "j" + code + "Li")
+        reduce(name, 201, dtype, (3, 201, 1, 7))
+        if code in "ifd":
+            reduce("reduction_prod_kernel", 189, dtype, jit=True)
+    reduce(MAXIMUM.replace("13Max", "18_GLOBAL__N__abcdef13Max"), 9)
+
+
+def aten_index():
+    import struct
+
+    pack = struct.pack_into
+    s, x, values, indices = stream(), alloc(32), alloc(16), alloc(16)
+    Long = C.c_int64
+    copy(x, (Long * 4)(3, 9, 1, 7), 32, 1, s)
+
+    def info(p, index):
+        width = C.sizeof(index)
+        t = C.create_string_buffer(12 + 50 * width)
+        pack("Q", t, 0, p.value)
+        for offset in (8, 8 + 25 * width, 8 + 50 * width):
+            pack("i", t, offset, 1)
+        return t
+
+    nonconst = TOPK.split("IKT_")[0] + "IT_T0_EES7_S7_bS7_S7_S8_S7_NS5_IlS7_EES7_PS6_"
+    for name, index, largest in (
+        (TOPK, Int, True),
+        (TOPK.replace("IljLi1ELb0", "IllLin1ELb1"), Long, False),
+        (nonconst, Int, False),
+        (TOPK.replace("IljLi", "IlmLi"), Long, True),
+    ):
+        check(lib.cudaMemsetAsync(values, 0, Z(16), s))
+        check(lib.cudaMemsetAsync(indices, 0, Z(16), s))
+        launch_guarded(
+            name,
+            s,
+            info(x, index),
+            index(4),
+            index(2),
+            C.c_bool(largest),
+            index(1),
+            index(1),
+            info(values, index),
+            index(1),
+            info(indices, index),
+            index(1),
+            ptr(),
+        )
+        expected = (9, 7) if largest else (1, 3)
+        positions = (1, 3) if largest else (2, 0)
+        assert read(values, 16, s) == bytes((Long * 2)(*expected))
+        assert read(indices, 16, s) == bytes((Long * 2)(*positions))
+
+    local = SCATTER.replace("10OpaqueType", "18_GLOBAL__N__abcdef10OpaqueType").replace("ES4_", "ES5_")
+    for name, fill in ((SCATTER, 21), (local, 31)):
+        op = C.create_string_buffer(560)
+        pack("ii", op, 0, 1, 2)
+        pack("ii", op, 304, 0, 8)
+        pack("QQ", op, 504, indices.value, 4)
+        pack("QQQQ", op, 528, x.value, 1, 4, fill)
+        launch_guarded(name, s, Int(2), op)
+        assert read(x, 32, s) == bytes((Long * 4)(3, fill, 1, fill))
+
+
+def aten_element():
+    import struct
+
+    pack = struct.pack_into
+    s, x, dst = stream(), alloc(32), alloc(64)
+    Long = C.c_int64
+    copy(x, (Long * 4)(3, 21, 20, 40), 32, 1, s)
+    for name in (COMPARE, COMPARE.replace("30bf7ff7", "feedcafe").replace("Lb0E", "Lb1E")):
+        check(lib.cudaMemsetAsync(dst, 0, Z(64), s))
+        launch_guarded(name, s, Int(4), (Long * 2)(1, 20), (ptr * 2)(dst, x))
+        assert read(dst, 4, s) == bytes([0, 1, 0, 1])
+    for side in ("A", "B"):
+        name = (
+            f"_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13{side}UnaryFunctorIllb"
+            "NS0_51_GLOBAL__N__c0ffee12_18_CompareEQKernel_cu_d8008c9616CompareGtFunctorIlEEEE"
+            "St5arrayIPcLm2EELb0EEEviT0_T1_"
+        )
+        launch_guarded(name, s, Int(4), (Long * 2)(0, 20), (ptr * 2)(dst, x))
+        assert read(dst, 4, s) == bytes([1, 0, 0, 0] if side == "A" else [0, 1, 0, 1])
+
+    for name, size, inner, dtype in (
+        (VECTORIZED, 2, 1, Long),
+        (VECTORIZED, 2, 2, Long),
+        (ALIGNED, 4, 1, Long),
+        (CONTIG, 4, 1, C.c_uint8),
+    ):
+        width = C.sizeof(dtype)
+        copy(x, (dtype * 4)(3, 21, 20, 40), 4 * width, 1, s)
+        check(lib.cudaMemsetAsync(dst, 0, Z(64), s))
+        meta = C.create_string_buffer(2720)
+        pack("QQ", meta, 0, x.value + 2 * width, x.value)
+        pack("II", meta, 1024, 0, 2 // inner)
+        pack("II", meta, 1536, 2 // inner, 2 // inner)
+        pack("II", meta, 2048, 2, 2)
+        launch_guarded(name, s, ptr(dst.value), meta, (Int * 8)(size, 0, 0, 0, 1), Int(0), Int(inner), rows=2)
+        assert read(dst, 4 * width, s) == bytes((dtype * 4)(20, 40, 3, 21))
+
+
 def control_fallback():
     import mmap
     import struct
@@ -1011,6 +1212,23 @@ def control_fallback():
     start, end = create(lib.cudaEventCreate), create(lib.cudaEventCreate)
     check(lib.cudaEventRecord(start, s))
     for name in (
+        MAXIMUM.replace("Li512E", "Li511E"),
+        MINIMUM.replace("T1_", "T2_"),
+        ANY.replace("EUlbl", "EUlbi"),
+        ALL.replace("jbLi", "jlLi"),
+        "reduction_prod_kernel_extra",
+        TOPK[:-1],
+        TOPK.replace("Lb0", "Lb2"),
+        TOPK.replace("IKT_", "IT_"),
+        SCATTER.replace("TensorAssign", "ReduceAssign"),
+        SCATTER.replace("ES4_", "ES5_"),
+        SCATTER.replace("ILi8EEE", "ILi3EEE"),
+        COMPARE.replace("50_GLOBAL", "49_GLOBAL"),
+        COMPARE.replace("30bf", "3!bf"),
+        VECTORIZED.replace("Li16ELi2", "Li16ELi4"),
+        VECTORIZED.replace("PcNS1_", "PT_NS1_"),
+        ALIGNED + "garbage",
+        CONTIG.replace("Li128E", "Li64E"),
         "unrelated_RMSNorm_gatherTopKIf",
         subtract.replace("Lm2E", "Lm3E"),
         cast.replace("LoadWithCast", "LoadNoCast"),
@@ -1090,6 +1308,47 @@ def control_fallback():
     assert read(out, 2, s) == b"ok"
 
 
+def torch_cuda():
+    import torch
+    import torch.distributed as dist
+
+    from metaops.object_hints import install_object_hints
+
+    torch.cuda.set_device(rank)
+    install_object_hints()
+    dist.init_process_group("nccl", init_method=(folder / "store").as_uri(), rank=rank, world_size=world)
+    try:
+        for length in (7, 65537):
+            objects = [{"rank": i, "data": bytes([65 + i]) * (length + 17 * i)} for i in range(world)]
+            result = [None] * world
+            dist.all_gather_object(result, objects[rank])
+            assert result == objects
+
+        t = torch.tensor([3, 9, 1, 7], device="cuda")
+        assert t.sum().item() == 20
+        assert t.max().item() == 9
+        assert t.min().item() == 1
+        assert t.any().item() is True
+        assert t.all().item() is True
+        assert t.prod().item() == 189
+        for dtype in (torch.int32, torch.uint8, torch.bool, torch.float32, torch.float64):
+            data = [3, 9, 1, 7] if dtype != torch.bool else [True, False, True, True]
+            u = torch.tensor(data, device="cuda", dtype=dtype)
+            for op in (sum, max, min, any, all, math.prod):
+                assert getattr(u, op.__name__)().item() == op(data), (dtype, op.__name__)
+            if dtype == torch.uint8:
+                assert torch.cat([u, u]).tolist() == data * 2
+        values, indices = torch.topk(t, 2)
+        assert values.tolist() == [9, 7]
+        assert indices.tolist() == [1, 3]
+        t.scatter_(0, indices, 21)
+        assert t.tolist() == [3, 21, 1, 21]
+        assert (t > 20).tolist() == [False, True, False, True]
+        assert torch.cat([t, values]).tolist() == [3, 21, 1, 21, 9, 7]
+    finally:
+        dist.destroy_process_group()
+
+
 def legacy():
     u = UID()
     check(lib.ncclGetUniqueId(B(u)))
@@ -1132,10 +1391,11 @@ def run(shim, folder, case, ranks, density=16):
                         case, "virtual_fidelity"
                     ),
                 )
+            flags = [] if case == "torch_cuda" else ["-S"]
             with (folder / f"log{i}").open("w") as log:
                 processes.append(
                     subprocess.Popen(
-                        [sys.executable, "-S", __file__, str(folder), case, str(i)],
+                        [sys.executable, *flags, __file__, str(folder), case, str(i)],
                         env=env,
                         stdout=log,
                         stderr=subprocess.STDOUT,
@@ -1195,6 +1455,10 @@ if __name__ == "__main__":
                 large_weights,
                 operators,
                 control_fallback,
+                torch_cuda,
+                aten_reduce,
+                aten_index,
+                aten_element,
             ]
         }
         actions[case]()
@@ -1209,8 +1473,46 @@ else:
     def shim(tmp_path_factory):
         return build_cuda_interposer(tmp_path_factory.mktemp("async-shim"))
 
+    def test_torch_cuda_nccl(tmp_path):
+        import re
+
+        import torch
+
+        if torch.version.cuda is None:
+            pytest.skip("CUDA-built PyTorch required for the LD_PRELOAD NCCL object collective")
+        # Match the Runtime ABI of the wheel, including toolkit headers installed by pip.
+        major = torch.version.cuda.split(".")[0]
+        roots = [Path(p) / "nvidia" / f"cu{major}" for p in sys.path]
+        roots.append(Path(os.getenv("CUDA_HOME", "/usr/local/cuda")))
+        roots.extend(Path(p) / "triton/backends/nvidia" for p in sys.path)
+        include = None
+        for root in roots:
+            header = root / "include/cuda_runtime_api.h"
+            if not header.is_file() or not (header.parent / "crt/host_defines.h").is_file():
+                continue
+            if re.search(rf"^#define\s+CUDART_VERSION\s+{major}\d{{3}}\b", header.read_text(), re.MULTILINE):
+                include = header.parent
+                break
+        if include is None and major != "12":
+            pytest.fail(f"CUDA {major} runtime and CRT headers required to build the matching preload shim")
+        so = build_cuda_interposer(tmp_path / "shim", cuda_include_dir=include)
+        run(so, tmp_path, "torch_cuda", [0, 1])
+
     @pytest.mark.parametrize(
-        "case", ["shm", "star", "strict", "pace", "idle", "large_weights", "control_fallback", "operators"]
+        "case",
+        [
+            "shm",
+            "star",
+            "strict",
+            "pace",
+            "idle",
+            "large_weights",
+            "control_fallback",
+            "operators",
+            "aten_reduce",
+            "aten_index",
+            "aten_element",
+        ],
     )
     def test_modes(shim, tmp_path, case):
         run(shim, tmp_path, case, [0])

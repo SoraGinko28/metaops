@@ -34,8 +34,7 @@ typedef struct MetaOpsReduceConfig {
 _Static_assert(sizeof(MetaOpsReduceConfig) == 64, "unexpected control reduction ABI");
 
 enum {
-    METAOPS_REDUCE_NONE = 0,
-    METAOPS_REDUCE_SUM,
+    METAOPS_REDUCE_SUM = 1,
     METAOPS_REDUCE_OR,
     METAOPS_REDUCE_AND,
     METAOPS_REDUCE_MAX,
@@ -43,13 +42,27 @@ enum {
     METAOPS_REDUCE_PROD
 };
 
-static int metaops_parse_reduce_config(const char *nm, const unsigned char *p,
-                                       MetaOpsReduceConfig *cfg, int *off) {
-    // The registered ReduceOp carries an int64 identity before its config.
-    // The compact form begins at the config. Never probe adjacent fields.
-    *off = control_sum_signature(nm) ? offsetof(ControlSumLong, config) : 0;
-    memcpy(cfg, p + *off, sizeof(*cfg));
-    return cfg->element_size_bytes == 8 && cfg->num_inputs > 0 && cfg->num_outputs > 0 &&
+typedef struct {
+    int op;
+    char input, output;
+    size_t config;
+} CtrlReduce;
+
+static size_t ctrl_reduce_base(const CtrlReduce *r) {
+    return (r->config + sizeof(MetaOpsReduceConfig) + sizeof(ControlOffset1) +
+            sizeof(ControlOffset2) + 7) & ~(size_t)7;
+}
+
+static int metaops_elem_type_size(char tc);
+static int metaops_elem_is_float(char tc);
+static int metaops_elem_read_val(const unsigned char *p, char tc, int64_t *iv, double *dv);
+static void metaops_elem_write_val(unsigned char *p, char tc, int64_t iv, double dv);
+
+static int metaops_parse_reduce_config(const CtrlReduce *r, const unsigned char *p,
+                                       MetaOpsReduceConfig *cfg) {
+    memcpy(cfg, p + r->config, sizeof(*cfg));
+    return cfg->element_size_bytes == metaops_elem_type_size(r->output) &&
+           cfg->num_inputs > 0 && cfg->num_outputs > 0 &&
            cfg->step_input > 0 && cfg->step_output > 0 && cfg->ctas_per_output == 1 &&
            cfg->block_width > 0 && cfg->block_width <= 1024 &&
            cfg->block_height > 0 && cfg->block_height <= 1024 &&
@@ -57,66 +70,6 @@ static int metaops_parse_reduce_config(const char *nm, const unsigned char *p,
            (cfg->output_vec_size == 1 || cfg->output_vec_size == 2 ||
             cfg->output_vec_size == 4 || cfg->output_vec_size == 8);
 }
-
-static int metaops_reduce_op_kind(const char *nm) {
-    if (!nm) return METAOPS_REDUCE_NONE;
-    if (strstr(nm, "sum_functor") || strstr(nm, "sum_kernel_cuda")) return METAOPS_REDUCE_SUM;
-    if (strstr(nm, "or_kernel_cuda")) return METAOPS_REDUCE_OR;
-    if (strstr(nm, "and_kernel_cuda")) return METAOPS_REDUCE_AND;
-    if (strstr(nm, "MaxNanFunctor") || strstr(nm, "max_kernel_cuda") || strstr(nm, "max_functor"))
-        return METAOPS_REDUCE_MAX;
-    if (strstr(nm, "MinNanFunctor") || strstr(nm, "min_kernel_cuda") || strstr(nm, "min_functor"))
-        return METAOPS_REDUCE_MIN;
-    if (strstr(nm, "prod_kernel_cuda") || strstr(nm, "prod_functor")) return METAOPS_REDUCE_PROD;
-    return METAOPS_REDUCE_NONE;
-}
-
-static char metaops_reduce_scalar_type(const char *nm) {
-    const char *p = strstr(nm, "8ReduceOpI");
-    if (!p) return 0;
-    return p[10];
-}
-
-static char metaops_reduce_out_type(const char *nm, char fallback) {
-    size_t len = strlen(nm);
-    size_t li1 = SIZE_MAX, li2 = SIZE_MAX;
-    for (size_t i = 0; i + 1 < len; ++i) {
-        if (nm[i] == 'L' && nm[i + 1] == 'i') {
-            li2 = li1;
-            li1 = i;
-        }
-    }
-    if (li2 != SIZE_MAX && li2 >= 2) return nm[li2 - 1];
-    return fallback;
-}
-
-static int metaops_mangled_type_size(char tc) {
-    switch (tc) {
-    case 'b':
-    case 'a':
-    case 'c':
-        return 1;
-    case 'h':
-    case 's':
-    case 't':
-        return 2;
-    case 'i':
-    case 'j':
-    case 'f':
-        return 4;
-    case 'l':
-    case 'm':
-    case 'x':
-    case 'y':
-    case 'd':
-        return 8;
-    default:
-        return 0;
-    }
-}
-
-static float metaops_fp16_to_float(uint16_t h);
-static float metaops_bf16_to_float(uint16_t b);
 
 typedef struct MetaOpsOffsetCalc {
     int dims;
@@ -153,232 +106,67 @@ static uint32_t metaops_offset_calc_get(const MetaOpsOffsetCalc *oc, uint32_t li
     return off;
 }
 
-static int metaops_try_emulate_reduce_kernel(const char *nm, void **args) {
-    if (!nm || !args || !args[0]) return 0;
-    if (!strstr(nm, "reduce_kernel")) return 0;
-    int op = metaops_reduce_op_kind(nm);
-    if (op == METAOPS_REDUCE_NONE) return 0;
-    const unsigned char *p = (const unsigned char *)args[0];
+static int metaops_try_emulate_reduce_kernel(const CtrlReduce *r, const unsigned char *p) {
     MetaOpsReduceConfig cfg;
-    int cfg_off = 0;
-    if (!metaops_parse_reduce_config(nm, p, &cfg, &cfg_off)) return 0;
-    if (cfg.num_outputs <= 0 || cfg.num_outputs > 4096) return 0;
-    if (cfg.num_inputs <= 0 || cfg.num_inputs > 65536) return 0;
-    if ((uint64_t)cfg.num_outputs * (uint64_t)cfg.num_inputs > 65536ULL) return 0;
-
-    char stc = metaops_reduce_scalar_type(nm);
-    char otc = metaops_reduce_out_type(nm, stc);
-    int out_size = metaops_mangled_type_size(otc);
-    if (out_size <= 0) out_size = cfg.element_size_bytes;
-    int in_elem_size = metaops_mangled_type_size(stc);
-    int is_half = 0, is_bf16 = 0;
-    if (strstr(nm, "BFloat16") || strstr(nm, "bfloat16")) {
-        is_bf16 = 1;
-        in_elem_size = 2;
-    } else if (strstr(nm, "Half") || strstr(nm, "__half")) {
-        is_half = 1;
-        in_elem_size = 2;
-    }
-    if (in_elem_size <= 0) in_elem_size = cfg.element_size_bytes;
-
-    int is_float = (stc == 'f' || stc == 'd' || is_half || is_bf16 || cfg.element_size_bytes == 4 ||
-                    cfg.element_size_bytes == 8) &&
-                   !(stc == 'i' || stc == 'j' || stc == 'l' || stc == 'm' || stc == 'x' || stc == 'y' ||
-                     stc == 's' || stc == 't');
-
-    size_t in_bytes = (size_t)cfg.num_inputs * (size_t)in_elem_size;
-    if (in_bytes == 0 || in_bytes > (1024ULL * 1024ULL)) return 0;
-
-    /* The packed ABI stores both device pointers after two offset calculators. */
-
-    size_t cfg_end = (size_t)cfg_off + sizeof(MetaOpsReduceConfig);
-    size_t src_off = (cfg_end + 404 + 504 + 7) & ~(size_t)7;
-    const void *src_ptr;
-    void *dst_ptr;
-    memcpy(&src_ptr, p + src_off, sizeof(src_ptr));
-    memcpy(&dst_ptr, p + src_off + 8, sizeof(dst_ptr));
-    if (!metaops_dev_range_classify(src_ptr, in_bytes) || !metaops_dev_range_classify(dst_ptr, out_size))
+    if (!metaops_parse_reduce_config(r, p, &cfg) || cfg.num_outputs > 4096 ||
+        (uint64_t)cfg.num_outputs * cfg.num_inputs > 65536) return 0;
+    const int op = r->op, in_size = metaops_elem_type_size(r->input);
+    const int out_size = metaops_elem_type_size(r->output);
+    const int floating = metaops_elem_is_float(r->input);
+    const size_t base = ctrl_reduce_base(r);
+    const unsigned char *src;
+    unsigned char *dst;
+    int noutputs;
+    memcpy(&src, p + base, sizeof(src));
+    memcpy(&dst, p + base + 8, sizeof(dst));
+    memcpy(&noutputs, p + base + 60, 4);
+    if (p[base + 56] || p[base + 57] != 1 || noutputs != 1 ||
+        !metaops_dev_range_classify(src, in_size) || !metaops_dev_range_classify(dst, out_size))
         return 0;
-    unsigned char accum_byte = p[src_off + 56];
-    unsigned char final_byte = p[src_off + 57];
-    int noutputs = 0;
-    memcpy(&noutputs, p + src_off + 60, sizeof(noutputs));
-    if (final_byte != 1 || accum_byte != 0 || noutputs != 1) {
-        return 0;
-    }
 
-    /* Decode the two OffsetCalculator objects that follow ReduceConfig. */
-    size_t ic_off = cfg_end;
-    size_t oc_off = ic_off + 404;
-    if (oc_off + 504 > src_off) {
-        if (src_off >= 504 + 404) {
-            oc_off = src_off - 504;
-            ic_off = oc_off - 404;
-        } else {
-            return 0;
-        }
-    }
+    const unsigned char *calc = p + r->config + sizeof(cfg);
     MetaOpsOffsetCalc ic, oc;
-    if (!metaops_load_offset_calc(p + ic_off, 1, &ic) || !metaops_load_offset_calc(p + oc_off, 2, &oc)) {
-        return 0;
-    }
-
-    int arg_size = cfg.element_size_bytes;
-    if (arg_size != 1 && arg_size != 2 && arg_size != 4 && arg_size != 8) {
-        return 0;
-    }
-
+    if (!metaops_load_offset_calc(calc, 1, &ic) ||
+        !metaops_load_offset_calc(calc + sizeof(ControlOffset1), 2, &oc)) return 0;
     for (int o = 0; o < cfg.num_outputs; ++o) {
-        uint32_t out_off = metaops_offset_calc_get(&oc, (uint32_t)o, 0);
-        uint32_t in_base = metaops_offset_calc_get(&oc, (uint32_t)o, 1);
-        if (!metaops_dev_range_classify((char *)dst_ptr + out_off, out_size)) return 0;
-
-        if (is_bf16 && strstr(nm, "sum_functor") && otc == '_') {
-            // BF16 gradient reduction with a substituted BF16 result type.
-            if (metaops_apply_range((char *)dst_ptr + out_off, NULL, 2, -1)) return 0;
+        unsigned char *out = dst + metaops_offset_calc_get(&oc, o, 0);
+        const unsigned char *in = src + metaops_offset_calc_get(&oc, o, 1);
+        if (!metaops_dev_range_classify(out, out_size)) return 0;
+        if (floating && metaops_control(in, in_size, 0) == 0) {
+            if (metaops_apply_range(out, NULL, out_size, -1)) return 0;
             continue;
         }
-        if (is_float && metaops_control((const char *)src_ptr + in_base, in_elem_size, 0) == 0) {
-            if (metaops_apply_range((char *)dst_ptr + out_off, NULL, out_size, -1)) return 0;
-            continue;
-        }
-        int have = 0;
-        double rf = 0.0;
-        int64_t ri = 0;
-        int bacc = (op == METAOPS_REDUCE_AND) ? 1 : 0;
+        int64_t ri = op == METAOPS_REDUCE_PROD || op == METAOPS_REDUCE_AND;
+        double rf = (double)ri;
         for (int i = 0; i < cfg.num_inputs; ++i) {
-            uint32_t in_off = in_base + metaops_offset_calc_get(&ic, (uint32_t)i, 0);
-            unsigned char raw[8] = {0};
-            if (!metaops_dev_range_classify((const char *)src_ptr + in_off, in_elem_size) ||
-                metaops_read_control(raw, (const char *)src_ptr + in_off, in_elem_size)) return 0;
+            const unsigned char *addr = in + metaops_offset_calc_get(&ic, i, 0);
+            unsigned char raw[8];
+            double v;
+            int64_t iv;
+            if (!metaops_dev_range_classify(addr, in_size) || metaops_read_control(raw, addr, in_size) ||
+                !metaops_elem_read_val(raw, r->input, &iv, &v)) return 0;
             if (op == METAOPS_REDUCE_OR || op == METAOPS_REDUCE_AND) {
-                int truth = 0;
-                for (int k = 0; k < in_elem_size; ++k)
-                    truth |= raw[k] != 0;
-                if (op == METAOPS_REDUCE_OR)
-                    bacc = bacc || truth;
-                else
-                    bacc = bacc && truth;
-                ri = bacc ? 1 : 0;
-                rf = (double)ri;
-                have = 1;
-                continue;
-            }
-            if (is_float) {
-                double v = 0.0;
-                if (is_half) {
-                    uint16_t h;
-                    memcpy(&h, raw, 2);
-                    v = (double)metaops_fp16_to_float(h);
-                } else if (is_bf16) {
-                    uint16_t b;
-                    memcpy(&b, raw, 2);
-                    v = (double)metaops_bf16_to_float(b);
-                } else if (in_elem_size == 4) {
-                    float f;
-                    memcpy(&f, raw, 4);
-                    v = (double)f;
-                } else if (in_elem_size == 8) {
-                    double d;
-                    memcpy(&d, raw, 8);
-                    v = d;
-                } else if (in_elem_size == 2) {
-                    int16_t s;
-                    memcpy(&s, raw, 2);
-                    v = (double)s;
-                } else {
-                    v = (double)(int8_t)raw[0];
-                }
-                if (!have) {
-                    if (op == METAOPS_REDUCE_PROD)
-                        rf = 1.0;
-                    else if (op == METAOPS_REDUCE_MAX || op == METAOPS_REDUCE_MIN)
-                        rf = v;
-                    else
-                        rf = 0.0;
-                    have = 1;
-                }
-                if (op == METAOPS_REDUCE_SUM)
-                    rf += v;
-                else if (op == METAOPS_REDUCE_PROD)
-                    rf *= v;
-                else if (op == METAOPS_REDUCE_MAX) {
-                    if (isnan(v) || v > rf) rf = v;
-                } else {
-                    if (isnan(v) || v < rf) rf = v;
-                }
+                int truth = floating ? v != 0 : iv != 0;
+                ri = op == METAOPS_REDUCE_OR ? ri || truth : ri && truth;
+            } else if (floating) {
+                if (op == METAOPS_REDUCE_SUM) rf += v;
+                else if (op == METAOPS_REDUCE_PROD) rf *= v;
+                else if (!i || isnan(v) || (op == METAOPS_REDUCE_MAX ? v > rf : v < rf)) rf = v;
+                if (r->output == 'f') rf = (float)rf;
             } else {
-                int64_t v = 0;
-                if (in_elem_size == 8) {
-                    memcpy(&v, raw, 8);
-                } else if (in_elem_size == 4) {
-                    int32_t x;
-                    memcpy(&x, raw, 4);
-                    v = (int64_t)x;
-                } else if (in_elem_size == 2) {
-                    int16_t x;
-                    memcpy(&x, raw, 2);
-                    v = (int64_t)x;
-                } else {
-                    v = (int64_t)(int8_t)raw[0];
-                }
-                if (!have) {
-                    if (op == METAOPS_REDUCE_PROD)
-                        ri = 1;
-                    else if (op == METAOPS_REDUCE_MAX || op == METAOPS_REDUCE_MIN)
-                        ri = v;
-                    else
-                        ri = 0;
-                    have = 1;
-                }
-                if (op == METAOPS_REDUCE_SUM)
-                    ri += v;
-                else if (op == METAOPS_REDUCE_PROD)
-                    ri *= v;
-                else if (op == METAOPS_REDUCE_MAX) {
-                    if (v > ri) ri = v;
-                } else {
-                    if (v < ri) ri = v;
-                }
+                // Unsigned arithmetic preserves modular integer reductions without signed overflow.
+                if (op == METAOPS_REDUCE_SUM) ri = (int64_t)((uint64_t)ri + (uint64_t)iv);
+                else if (op == METAOPS_REDUCE_PROD) ri = (int64_t)((uint64_t)ri * (uint64_t)iv);
+                else if (!i || (op == METAOPS_REDUCE_MAX ? iv > ri : iv < ri)) ri = iv;
             }
         }
-        if (!have) continue;
-        if (is_float) ri = (int64_t)rf;
-
-        unsigned char out_buf[8] = {0};
-        switch (otc) {
-        case 'b':
-        case 'a':
-        case 'c':
-            out_buf[0] = (ri != 0) ? 1 : 0;
-            break;
-        case 'f': {
-            float f = (float)rf;
-            memcpy(out_buf, &f, 4);
-            break;
-        }
-        case 'd': {
-            double d = rf;
-            memcpy(out_buf, &d, 8);
-            break;
-        }
-        case 'i':
-        case 'j': {
-            int32_t v = (int32_t)ri;
-            memcpy(out_buf, &v, 4);
-            break;
-        }
-        default: {
-            int64_t v = ri;
-            memcpy(out_buf, &v, 8);
-            break;
-        }
-        }
-        if (out_size > 8) out_size = 8;
-        if (metaops_write_control((char *)dst_ptr + out_off, out_buf, out_size)) return 0;
+        unsigned char result[8];
+        metaops_elem_write_val(result, r->output, ri, rf);
+        if (metaops_write_control(out, result, out_size)) return 0;
     }
     return 1;
 }
+
 /* --------------------------------------------------------------------------
  * Targeted control-tensor elementwise semantics.
  *
@@ -479,14 +267,14 @@ static int metaops_elem_read_val(const unsigned char *p, char tc, int64_t *iv, d
         float v;
         memcpy(&v, p, 4);
         *dv = v;
-        *iv = (int64_t)v;
+        *iv = v >= -0x1p63 && v < 0x1p63 ? (int64_t)v : 0;
         return 1;
     }
     case 'd': {
         double v;
         memcpy(&v, p, 8);
         *dv = v;
-        *iv = (int64_t)v;
+        *iv = v >= -0x1p63 && v < 0x1p63 ? (int64_t)v : 0;
         return 1;
     }
     default:
@@ -901,22 +689,29 @@ static int metaops_scalar_store(int dt, unsigned char *p, const MetaOpsScalarVal
     }
 }
 
-static int metaops_try_emulate_direct_copy(int N, void **args) {
-    if (N <= 0 || !args[2] || !args[5] || !args[6]) return 0;
+static int metaops_try_emulate_direct_copy(int N, void **args, char promote) {
+    if (N <= 0 || !args[2]) return 0;
     const unsigned char *darr = (const unsigned char *)args[2];
     void *pout = NULL, *pin = NULL;
     memcpy(&pout, darr, sizeof(pout));
     memcpy(&pin, darr + 8, sizeof(pin));
     if (!pout || !pin) return 0;
-    int in_dt = (int)(int8_t)((const unsigned char *)args[5])[0];
-    int out_dt = (int)(int8_t)((const unsigned char *)args[6])[0];
-    int in_sz = 0, out_sz = 0;
+    // Specialized vectorized copies promote int32 and bool before sum/prod.
+    int in_dt = promote == 'b' ? 11 : 3, out_dt = 4;
+    if (!promote) {
+        if (!args[5] || !args[6]) return 0;
+        in_dt = *(const unsigned char *)args[5];
+        out_dt = *(const unsigned char *)args[6];
+    }
+    int in_sz, out_sz;
     if (!metaops_dtype_size(in_dt, &in_sz) || !metaops_dtype_size(out_dt, &out_sz)) return 0;
-    uint32_t load_width, store_width;
-    memcpy(&load_width, (const char *)args[5] + 4, 4);
-    memcpy(&store_width, (const char *)args[6] + 4, 4);
-    if (load_width != (unsigned)in_sz || store_width != (unsigned)out_sz ||
-        !metaops_dev_range_classify(pin, (size_t)N * in_sz) ||
+    if (!promote) {
+        uint32_t load_width, store_width;
+        memcpy(&load_width, (const char *)args[5] + 4, 4);
+        memcpy(&store_width, (const char *)args[6] + 4, 4);
+        if (load_width != (unsigned)in_sz || store_width != (unsigned)out_sz) return 0;
+    }
+    if (!metaops_dev_range_classify(pin, (size_t)N * in_sz) ||
         !metaops_dev_range_classify(pout, (size_t)N * out_sz)) return 0;
     // Optimizer master weights often cast an already virtual bf16 tensor.
     // Preserve tensor provenance instead of reading synthetic control bytes.
@@ -972,10 +767,12 @@ static int metaops_try_emulate_elementwise_kernel(const char *nm, void **args, i
     int N = 0;
     memcpy(&N, args[0], sizeof(N));
     if (strstr(nm, "direct_copy_kernel_cuda") && strstr(nm, "unrolled_elementwise_kernel")) {
-        return metaops_try_emulate_direct_copy(N, args);
+        return metaops_try_emulate_direct_copy(N, args, 0);
     }
     if (N <= 0 || N > 65536) return 0;
 
+    const char *convert = strstr(nm, "converting_copy_kernel_cudaI");
+    if (convert) return metaops_try_emulate_direct_copy(N, args, convert[strlen("converting_copy_kernel_cudaI")]);
     const unsigned char *f = (const unsigned char *)args[1];
     const unsigned char *darr = (const unsigned char *)args[2];
     void *p0 = NULL, *p1 = NULL, *p2 = NULL;
@@ -1111,7 +908,7 @@ static int metaops_try_emulate_elementwise_kernel(const char *nm, void **args, i
         if (in_sz <= 0 || out_sz <= 0) return 0;
         op = metaops_elem_functor_kind(nm);
         if (op == METAOPS_ELEM_NONE) return 0;
-        scalar_off = metaops_elem_align(1, in_sz);
+        scalar_off = metaops_elem_align(op == METAOPS_ELEM_EQ ? 4 : 1, in_sz);
         int64_t sc_i = 0;
         double sc_d = 0.0;
         if (!metaops_elem_read_val(f + scalar_off, scalar_tc, &sc_i, &sc_d)) return 0;
@@ -1587,187 +1384,95 @@ static int metaops_try_emulate_elementwise_kernel(const char *nm, void **args, i
     return 0;
 }
 
-static int metaops_parse_opaque_elem_size(const char *nm) {
-    const char *p = strstr(nm, "OpaqueTypeIL");
-    if (!p) return 0;
-    p += strlen("OpaqueTypeIL");
-    if (*p != 'j' && *p != 'i' && *p != 'l' && *p != 'm' && *p != 'h' && *p != 't') return 0;
-    p++;
-    int v = 0, digits = 0;
-    while (*p >= '0' && *p <= '9') {
-        if (digits == 2) return 0;
-        v = v * 10 + (*p - '0');
-        p++;
-        digits++;
-    }
-    if (!digits || *p != 'E') return 0;
-    return v;
+// TensorInfo contains a data pointer, sizes[25], strides[25] and an int dims.
+// IndexType controls both arrays and all six scalar size and stride slots.
+static uint64_t ctrl_index(const void *p, int width) {
+    uint64_t value = 0;
+    memcpy(&value, p, width);
+    return value;
 }
 
-/* Read one TensorInfo row offset (in elements) using IndexToOffset over the
- * TensorInfo's sizes/strides arrays.  TensorInfo layout (PyTorch 2.x):
- *   data ptr @0, uint32 sizes[25] @8, uint32 strides[25] @108, int32 dims @208 */
-static int metaops_ti_row_offset(const unsigned char *ti, uint64_t row, void **out_data, uint64_t *out_off) {
-    void *data = NULL;
-    uint32_t sizes[25], strides[25];
-    int32_t dims = 0;
+static unsigned char *ctrl_topk_row(const unsigned char *ti, int width, uint64_t row,
+                                    uint64_t n, uint64_t stride, int esz) {
+    unsigned char *data;
+    int dims;
     memcpy(&data, ti, sizeof(data));
-    memcpy(sizes, ti + 8, sizeof(sizes));
-    memcpy(strides, ti + 108, sizeof(strides));
-    memcpy(&dims, ti + 208, sizeof(dims));
-    if (!data || dims <= 0 || dims > 25) return 0;
-    uint64_t lin = row, off = 0;
-    for (int i = dims - 1; i >= 1; --i) {
-        if (sizes[i] == 0) return 0;
-        off += (lin % (uint64_t)sizes[i]) * (uint64_t)strides[i];
-        lin /= (uint64_t)sizes[i];
+    memcpy(&dims, ti + 8 + 50 * width, 4);
+    if (!data || dims < 1 || dims > 25 || !stride) return NULL;
+    uint64_t off = 0;
+    for (int d = dims - 1; d >= 0; --d) {
+        uint64_t size = ctrl_index(ti + 8 + d * width, width);
+        uint64_t step = ctrl_index(ti + 8 + (25 + d) * width, width);
+        uint64_t term;
+        if (!size || __builtin_mul_overflow(row % size, step, &term) ||
+            __builtin_add_overflow(off, term, &off)) return NULL;
+        row /= size;
     }
-    off += lin * (uint64_t)strides[0];
-    if (out_data) *out_data = data;
-    if (out_off) *out_off = off;
-    return 1;
+    uint64_t last;
+    if (row || __builtin_mul_overflow(n - 1, stride, &last) ||
+        __builtin_add_overflow(off, last, &last) || last >= PTRDIFF_MAX / (uint64_t)esz ||
+        !metaops_dev_range_classify(data, (last + 1) * esz)) return NULL;
+    return data + off * esz;
 }
 
-/* Rank real control values only. The caller invalidates both outputs
- * when the input is virtual or the launch exceeds control bounds. */
-static int metaops_try_emulate_gather_topk(const char *nm, void **args) {
-    if (!nm || !args || !args[0] || !args[1] || !args[2] || !args[4] || !args[6] || !args[8]) return 0;
-    const char *gk = strstr(nm, "gatherTopKI");
-    if (!gk) return 0;
-    uint32_t input_slice_size = 0, k = 0, num_slices = 0;
-    uint32_t topk_stride = 1, idx_stride = 1;
-    memcpy(&input_slice_size, args[1], 4);
-    memcpy(&k, args[2], 4);
-    memcpy(&num_slices, args[4], 4);
-    memcpy(&topk_stride, args[7], 4);
-    memcpy(&idx_stride, args[9], 4);
-    if (input_slice_size == 0 || input_slice_size > 4096 || k == 0 || k > 64 || num_slices == 0 ||
-        (uint64_t)num_slices * input_slice_size > 65536)
+static int metaops_try_emulate_gather_topk(const char *nm, void **args, int width, int tsz) {
+    uint64_t n = ctrl_index(args[1], width), k = ctrl_index(args[2], width);
+    uint64_t rows = ctrl_index(args[4], width), stride = ctrl_index(args[5], width);
+    uint64_t vs = ctrl_index(args[7], width), is = ctrl_index(args[9], width);
+    int largest = *(unsigned char *)args[3];
+    if (!n || n > 4096 || !k || k > n || k > 64 || !rows || rows > 65536 / n || largest > 1)
         return 0;
-
-    const char *tp = gk + strlen("gatherTopKI");
-    int tsz = 0, is_bf16 = 0, is_fp16 = 0, is_f64 = 0, is_f32 = 0;
-    char tc = 0;
-    if (strncmp(tp, "N3c108BFloat16E", 15) == 0) {
-        tsz = 2;
-        is_bf16 = 1;
-    } else if (strncmp(tp, "N3c104HalfE", 11) == 0) {
-        tsz = 2;
-        is_fp16 = 1;
-    } else if (*tp == 'd') {
-        tsz = 8;
-        is_f64 = 1;
-    } else if (*tp == 'f') {
-        tsz = 4;
-        is_f32 = 1;
-    } else {
-        tc = *tp;
-        tsz = metaops_elem_type_size(tc);
-        if (tsz <= 0 || tsz > 8) return 0;
-    }
-
-    /* Extract the input tensor data pointer (TensorInfo @0) and classify it:
-     * untracked -> not our kernel; large virtual input -> no-op (0 RSS, no
-     * synthetic writes); small tracked input -> emulate as before. */
-    void *in_ptr = NULL;
-    memcpy(&in_ptr, args[0], sizeof(in_ptr));
-    if (!in_ptr) return 0;
-    int in_k = metaops_dev_range_classify(in_ptr, (size_t)tsz);
-    if (in_k == 0) return 0;
-
-    /* Check both output allocations before writing any rows. */
-    void *chk_top = NULL, *chk_idx = NULL;
-    uint64_t chk_off = 0;
-    if (!metaops_ti_row_offset((const unsigned char *)args[6], 0, &chk_top, &chk_off)) return 0;
-    if (!metaops_ti_row_offset((const unsigned char *)args[8], 0, &chk_idx, &chk_off)) return 0;
-    int tk = metaops_dev_range_classify((unsigned char *)chk_top, (size_t)tsz);
-    int ik = metaops_dev_range_classify((unsigned char *)chk_idx, 8);
-    if (tk == 0 || ik == 0) return 0;
-
-    for (uint32_t r = 0; r < num_slices; ++r) {
-        void *topk_data = NULL, *idx_data = NULL;
-        uint64_t topk_off = 0, idx_off = 0;
-        if (!metaops_ti_row_offset((const unsigned char *)args[6], r, &topk_data, &topk_off)) return 0;
-        if (!metaops_ti_row_offset((const unsigned char *)args[8], r, &idx_data, &idx_off)) return 0;
-        // The TCP control path ranks actual inputs, including values written
-        // by an earlier receive.
+    const char *type = strstr(nm, "gatherTopKI") + strlen("gatherTopKI");
+    for (uint64_t row = 0; row < rows; ++row) {
+        unsigned char *in = ctrl_topk_row(args[0], width, row, n, stride, tsz);
+        unsigned char *values = ctrl_topk_row(args[6], width, row, k, vs, tsz);
+        unsigned char *indices = ctrl_topk_row(args[8], width, row, k, is, 8);
+        if (!in || !values || !indices) return 0;
         unsigned char best[64][8];
-        double scores[64];
-        int64_t indices[64];
-        {
-            uint32_t stride;
-            memcpy(&stride, args[5], 4);
-            void *base;
-            uint64_t offset;
-            if (!stride || k > input_slice_size || !metaops_ti_row_offset(args[0], r, &base, &offset))
-                return 0;
-            for (uint32_t i = 0; i < input_slice_size; i++) {
-                unsigned char raw[8] = {0};
-                const void *src = (char *)base + (offset + (uint64_t)i * stride) * tsz;
-                if (!metaops_dev_range_classify(src, tsz) || metaops_read_control(raw, src, tsz)) return 0;
+        long double scores[64];
+        int64_t positions[64];
+        for (uint64_t i = 0; i < n; ++i) {
+            unsigned char raw[8];
+            if (metaops_read_control(raw, in + i * stride * tsz, tsz)) return 0;
+            long double score;
+            if (*type == 'N') {
+                uint16_t bits;
+                memcpy(&bits, raw, 2);
+                score = !strncmp(type, "N3c104HalfE", 11) ? metaops_fp16_to_float(bits)
+                                                          : metaops_bf16_to_float(bits);
+            } else {
                 double v;
                 int64_t iv;
-                if (is_fp16 || is_bf16) {
-                    uint16_t bits;
-                    memcpy(&bits, raw, 2);
-                    v = is_fp16 ? metaops_fp16_to_float(bits) : metaops_bf16_to_float(bits);
-                } else if (!metaops_elem_read_val(raw, is_f32 ? 'f' : is_f64 ? 'd' : tc, &iv, &v))
-                    return 0;
-                unsigned j = i < k ? i : k;
-                while (j && (*(unsigned char *)args[3] ? v > scores[j - 1] : v < scores[j - 1])) {
-                    if (j < k) {
-                        scores[j] = scores[j - 1];
-                        indices[j] = indices[j - 1];
-                        memcpy(best[j], best[j - 1], tsz);
-                    }
-                    j--;
-                }
+                if (!metaops_elem_read_val(raw, *type, &iv, &v)) return 0;
+                score = metaops_elem_is_float(*type) ? (long double)v : (long double)iv;
+            }
+            uint64_t j = i < k ? i : k;
+            while (j && (largest ? score > scores[j - 1] : score < scores[j - 1])) {
                 if (j < k) {
-                    scores[j] = v;
-                    indices[j] = i;
-                    memcpy(best[j], raw, tsz);
+                    scores[j] = scores[j - 1];
+                    positions[j] = positions[j - 1];
+                    memcpy(best[j], best[j - 1], tsz);
                 }
+                --j;
+            }
+            if (j < k) {
+                scores[j] = score;
+                positions[j] = i;
+                memcpy(best[j], raw, tsz);
             }
         }
-        for (uint32_t j = 0; j < k; ++j) {
-            uint64_t eoff = topk_off + (uint64_t)j * (uint64_t)topk_stride;
-            void *vp = (unsigned char *)topk_data + eoff * (uint64_t)tsz;
-            if (!metaops_dev_range_classify(vp, (size_t)tsz)) return 0;
-            metaops_elem_dev_write(vp, best[j], (size_t)tsz);
-            int64_t idx = indices[j];
-            uint64_t ioff = idx_off + (uint64_t)j * (uint64_t)idx_stride;
-            void *ip = (unsigned char *)idx_data + ioff * 8u;
-            if (!metaops_dev_range_classify(ip, 8)) return 0;
-            metaops_elem_dev_write(ip, &idx, 8);
+        for (uint64_t j = 0; j < k; ++j) {
+            metaops_elem_dev_write(values + j * vs * tsz, best[j], tsz);
+            metaops_elem_dev_write(indices + j * is * 8, &positions[j], 8);
         }
     }
     return 1;
-}
-
-/* Parse the index type size (4 for int32 'i', 8 for int64 'l'/'x') from
- * _cuda_scatter_fill_internal_kernel<OpaqueType<N>, index_t>.
- * In Itanium ABI: NS0_10OpaqueTypeILi4EEE{i|l}Ecl -> three 'E's close
- * Li4E, OpaqueType<...>, and N...E before the index type character. */
-static int metaops_parse_scatter_index_size(const char *nm) {
-    const char *p = strstr(nm, "OpaqueTypeIL");
-    if (!p) return 0;
-    p += strlen("OpaqueTypeIL");
-    while (*p && *p != 'E')
-        p++;
-    while (*p == 'E')
-        p++;
-    char idx_tc = *p;
-    if (idx_tc == 'i' || idx_tc == 'j') return 4;
-    if (idx_tc == 'l' || idx_tc == 'x' || idx_tc == 'm' || idx_tc == 'y') return 8;
-    return 0;
 }
 
 /* PyTorch Tensor.scatter_(dim, index, scalar) fill kernel.  Lambda layout:
  * OffsetCalculator<2> @0 (504 bytes), index_ptr @504, index_size @512,
  * self_ptr @528, index_stride @536 (elements), numel @544, src_val @552. */
-static int metaops_try_emulate_scatter_fill(const char *nm, void **args) {
-    if (!nm || !args || !args[0] || !args[1]) return 0;
-    if (!strstr(nm, "_cuda_scatter_fill_internal_kernel")) return 0;
+static int metaops_try_emulate_scatter_fill(void **args, int esz, int isz, int compact) {
     int n = 0;
     memcpy(&n, args[0], 4);
     if (n <= 0 || n > (1 << 20)) return 0;
@@ -1781,24 +1486,21 @@ static int metaops_try_emulate_scatter_fill(const char *nm, void **args) {
     }
     if (prod < (uint64_t)n) return 0;
     void *index_ptr = NULL, *self_ptr = NULL;
-    int64_t index_stride = 0, numel = 0;
+    int64_t index_size, index_stride, numel;
     memcpy(&index_ptr, p + 504, 8);
+    memcpy(&index_size, p + 512, 8);
     memcpy(&self_ptr, p + 528, 8);
     memcpy(&index_stride, p + 536, 8);
     memcpy(&numel, p + 544, 8);
     if (!index_ptr || !self_ptr || index_stride <= 0 || numel <= 0) return 0;
-    int esz = metaops_parse_opaque_elem_size(nm);
-    if (esz <= 0 || esz > 16) return 0;
-    int isz = metaops_parse_scatter_index_size(nm);
-    if (isz != 4 && isz != 8) return 0;
+    // The compact test descriptor predates the explicit index_size field.
+    if (compact) index_size = numel;
 
     int sk = metaops_dev_range_classify(self_ptr, (size_t)esz);
     int ik = metaops_dev_range_classify(index_ptr, (size_t)isz);
     if (sk == 0 || ik == 0) return 0;
 
-    unsigned char src_val[16];
-    memset(src_val, 0, sizeof(src_val));
-    memcpy(src_val, p + 552, (size_t)esz);
+    const unsigned char *src_val = p + 552;
     for (int i = 0; i < n; ++i) {
         uint32_t off0 = metaops_offset_calc_get(&oc, (uint32_t)i, 0);
         uint32_t off1 = metaops_offset_calc_get(&oc, (uint32_t)i, 1);
@@ -1812,8 +1514,11 @@ static int metaops_try_emulate_scatter_fill(const char *nm, void **args) {
         } else {
             metaops_elem_dev_read(&idx, ip, 8);
         }
-        if (idx < 0 || idx >= numel) continue;
-        uint64_t boff = (uint64_t)off0 + (uint64_t)idx * (uint64_t)index_stride * (uint64_t)esz;
+        uint64_t boff;
+        if (idx < 0 || idx >= index_size ||
+            __builtin_mul_overflow((uint64_t)idx, (uint64_t)index_stride, &boff) ||
+            boff > (PTRDIFF_MAX - (uint64_t)off0) / esz) return 0;
+        boff = off0 + boff * esz;
         void *dp = (unsigned char *)self_ptr + boff;
         if (!metaops_dev_range_classify(dp, (size_t)esz)) return 0;
         metaops_elem_dev_write(dp, src_val, (size_t)esz);
@@ -1882,101 +1587,67 @@ static int metaops_try_emulate_nocast_direct_copy(const char *nm, void **args) {
     return 1;
 }
 
-/* torch.cat fast path: CatArrayBatchedCopy_alignedK_contig.  Inputs are
- * contiguous; the metadata struct carries per-input pointer, output offset
- * along the concat dim, concat-dim size and numel arrays (128 entries each). */
-static int metaops_try_emulate_cat_aligned(const char *nm, dim3 gridDim, void **args) {
-    if (!nm || !args || !args[0] || !args[1] || !args[2] || !args[3]) return 0;
-    int esz = metaops_parse_opaque_elem_size(nm);
-    if (esz <= 0 || esz > 16) return 0;
-    int n = (int)gridDim.y;
-    if (n <= 0 || n > 128) return 0;
-    void *pout = NULL;
-    memcpy(&pout, args[0], sizeof(pout));
-    if (!pout) return 0;
-    const unsigned char *meta = (const unsigned char *)args[1];
-    const unsigned char *ts = (const unsigned char *)args[2];
-    int concat_dim = 0;
-    memcpy(&concat_dim, args[3], sizeof(concat_dim));
-    if (concat_dim < 0 || concat_dim >= 4) return 0;
-    uint32_t sizes[4], strides[4];
+typedef struct { int dims, lanes; } CtrlCat;
+
+// Only the first Dims entries are initialized. Vectorized output sizes count
+// vectors, while offsets, concat sizes and numel in the input metadata do not.
+static size_t ctrl_cat_count(CtrlCat cat, const void *ts) {
+    size_t count = cat.lanes ? cat.lanes : 1;
+    uint32_t sizes[4];
     memcpy(sizes, ts, sizeof(sizes));
-    memcpy(strides, ts + 16, sizeof(strides));
-    uint64_t out_concat_size = sizes[concat_dim];
-    uint64_t inner = strides[concat_dim];
-    if (out_concat_size == 0 || inner == 0) return 0;
+    for (int d = 0; d < (cat.dims ? cat.dims : 4); ++d)
+        if (__builtin_mul_overflow(count, sizes[d], &count)) return 0;
+    return count;
+}
 
-    uint64_t total_elems = 0;
-    uint64_t max_out_end_bytes = 0;
-    int non_empty_count = 0;
-    for (int i = 0; i < n; ++i) {
-        void *pin_i = NULL;
-        memcpy(&pin_i, meta + 8 * (size_t)i, 8);
-        uint32_t numel_i = 0, csz_i = 0, off_i = 0;
-        memcpy(&numel_i, meta + 2048 + 4 * (size_t)i, 4);
-        memcpy(&csz_i, meta + 1536 + 4 * (size_t)i, 4);
-        memcpy(&off_i, meta + 1024 + 4 * (size_t)i, 4);
-        /* Skip zero-sized inputs in mixed batches like widths [3, 0, 5]. */
-        if (csz_i == 0 || numel_i == 0) continue;
-        if (!pin_i) return 0;
-        uint64_t row_elems = (uint64_t)csz_i * inner;
-        if (row_elems == 0 || (uint64_t)numel_i % row_elems != 0) return 0;
-        if ((uint64_t)off_i + (uint64_t)csz_i > out_concat_size) return 0;
-        uint64_t in_bytes = (uint64_t)numel_i * (uint64_t)esz;
-        int sk = metaops_dev_range_classify(pin_i, (size_t)in_bytes);
-        if (sk == 0) return 0;
-        uint64_t outer = (uint64_t)numel_i / row_elems;
-        uint64_t last_dst_end =
-            (((outer - 1) * out_concat_size + (uint64_t)off_i) * inner + row_elems) * (uint64_t)esz;
-        if (last_dst_end > max_out_end_bytes) max_out_end_bytes = last_dst_end;
-        total_elems += numel_i;
-        non_empty_count++;
-        if (total_elems > (64ULL << 20)) return 0;
-    }
-    if (non_empty_count == 0 || max_out_end_bytes == 0) return 1;
-    int dk = metaops_dev_range_classify(pout, (size_t)max_out_end_bytes);
-    if (dk == 0) return 0;
-    if (total_elems * (uint64_t)esz > (128ULL << 20)) return 0;
-
-    const size_t chunk_bytes = 1u << 20;
-    int ok = 1;
-    for (int i = 0; i < n && ok; ++i) {
-        void *pin_i = NULL;
-        memcpy(&pin_i, meta + 8 * (size_t)i, 8);
-        uint32_t numel_i = 0, csz_i = 0, off_i = 0;
-        memcpy(&numel_i, meta + 2048 + 4 * (size_t)i, 4);
-        memcpy(&csz_i, meta + 1536 + 4 * (size_t)i, 4);
-        memcpy(&off_i, meta + 1024 + 4 * (size_t)i, 4);
-        if (csz_i == 0 || numel_i == 0) continue;
-        if (!pin_i) {
-            ok = 0;
-            break;
-        }
-        uint64_t row_elems = (uint64_t)csz_i * inner;
-        uint64_t outer = (uint64_t)numel_i / row_elems;
-        uint64_t row_bytes = row_elems * (uint64_t)esz;
-        for (uint64_t a = 0; a < outer && ok; ++a) {
-            uint64_t src_elem = a * row_elems;
-            uint64_t dst_elem = (a * out_concat_size + (uint64_t)off_i) * inner;
-            uint64_t done_b = 0;
-            while (done_b < row_bytes) {
-                size_t seg = (size_t)(row_bytes - done_b);
-                if (seg > chunk_bytes) seg = chunk_bytes;
-                const unsigned char *sp = (const unsigned char *)pin_i + src_elem * (uint64_t)esz + done_b;
-                unsigned char *dp = (unsigned char *)pout + dst_elem * (uint64_t)esz + done_b;
-                if (!metaops_dev_range_classify(sp, seg) || !metaops_dev_range_classify(dp, seg)) {
-                    ok = 0;
-                    break;
-                }
-                if (metaops_apply_range(dp, sp, seg, 0)) {
-                    ok = 0;
-                    break;
-                }
-                done_b += seg;
+static int metaops_try_emulate_cat(CtrlCat cat, int esz, unsigned n, void **args) {
+    unsigned char *out;
+    memcpy(&out, args[0], sizeof(out));
+    size_t count = ctrl_cat_count(cat, args[2]);
+    if (!count || count > (128u << 20) / esz || !metaops_dev_range_classify(out, count * esz)) return 0;
+    int dim;
+    uint32_t sizes[4], strides[4], inner;
+    memcpy(&dim, args[3], 4);
+    if (dim < 0 || dim >= (cat.dims ? cat.dims : 4)) return 0;
+    memcpy(sizes, args[2], sizeof(sizes));
+    memcpy(strides, (char *)args[2] + 16, sizeof(strides));
+    if (cat.dims) memcpy(&inner, args[4], 4);
+    else inner = strides[dim]; // Compact registration has only four slots.
+    if (!inner) return 0;
+    uint64_t row = (uint64_t)sizes[dim] * inner;
+    if (cat.lanes) {
+        if (dim != cat.dims - 1 || strides[dim] != 1) return 0;
+        row = (uint64_t)sizes[dim] * cat.lanes;
+    } else if (inner != strides[dim]) return 0;
+    if (!row || count % row || row % inner) return 0;
+    const size_t outer = count / row;
+    const unsigned char *meta = args[1];
+    // CatArrInputTensorMetadata<T, unsigned, 128, 1> has four parallel
+    // arrays followed by contiguity flags and unused input strides.
+    for (unsigned i = 0; i < n; ++i) {
+        const unsigned char *in;
+        uint32_t offset, size, numel;
+        memcpy(&in, meta + 8 * i, 8);
+        memcpy(&offset, meta + 1024 + 4 * i, 4);
+        memcpy(&size, meta + 1536 + 4 * i, 4);
+        memcpy(&numel, meta + 2048 + 4 * i, 4);
+        if (!size && !numel) continue;
+        uint64_t start = (uint64_t)offset * inner, length = (uint64_t)size * inner;
+        if (!length || start > row || length > row - start || length * outer != numel ||
+            (cat.lanes && (start % cat.lanes || length % cat.lanes)) ||
+            !metaops_dev_range_classify(in, (size_t)numel * esz)) return 0;
+        for (size_t j = 0; j < outer; ++j) {
+            size_t bytes = length * esz;
+            for (size_t done = 0; done < bytes;) {
+                size_t chunk = bytes - done;
+                if (chunk > (1u << 20)) chunk = 1u << 20;
+                if (metaops_apply_range(out + (j * row + start) * esz + done,
+                                        in + j * bytes + done, chunk, 0)) return 0;
+                done += chunk;
             }
         }
     }
-    return ok;
+    return 1;
 }
 
 // cudaLaunchKernel supplies no length for argv. Resolve the complete ABI
@@ -1985,7 +1656,9 @@ static int metaops_try_emulate_cat_aligned(const char *nm, dim3 gridDim, void **
 typedef enum { CTRL_REDUCE, CTRL_TOPK, CTRL_SCATTER, CTRL_NOCAST, CTRL_ELEMENT, CTRL_CAT } CtrlKind;
 typedef struct {
     CtrlKind kind;
-    int output_width, pointers;
+    CtrlReduce reduce;
+    CtrlCat cat;
+    int output_width, pointers, index_width;
     dim3 grid;
     void *argv[10];
     _Alignas(8) unsigned char payload[3072];
@@ -1994,8 +1667,100 @@ typedef struct {
 
 static const char *ctrl_prefix(const char *name, const char *prefix) {
     size_t n = strlen(prefix);
-    return !strncmp(name, prefix, n) ? name + n : NULL;
+    return name && !strncmp(name, prefix, n) ? name + n : NULL;
 }
+
+// Consume one length-prefixed compiler namespace, only at a namespace boundary.
+// On a missing or malformed token leave the cursor for the exact matcher.
+static const char *ctrl_skip_anon_ns(const char *p) {
+    if (!p || *p < '1' || *p > '9') return p;
+    const char *start = p;
+    size_t len = 0;
+    while (*p >= '0' && *p <= '9') {
+        len = len * 10 + (*p++ - '0');
+        if (len > 1024) return start;
+    }
+    const char *id = ctrl_prefix(p, "_GLOBAL__N__");
+    if (!id || len <= (size_t)(id - p) || strlen(p) < len) return start;
+    for (; id < p + len; ++id)
+        if (!((*id >= 'a' && *id <= 'z') || (*id >= 'A' && *id <= 'Z') ||
+              (*id >= '0' && *id <= '9') || *id == '_')) return start;
+    return p + len;
+}
+
+static int ctrl_reduce_layout(const char *nm, size_t *op_size, CtrlReduce *r) {
+    if (!strcmp(nm, "reduce_kernel_sum_functor8ReduceOpIl")) {
+        *r = (CtrlReduce){METAOPS_REDUCE_SUM, 'l', 'l', 0};
+        *op_size = ctrl_reduce_base(r) + 64;
+        return 8;
+    }
+    const char *p = ctrl_prefix(nm, "_ZN2at6native13reduce_kernelILi");
+    if (!p) return 0;
+    const char *body = ctrl_prefix(p, "512ELi1E");
+    if (!body) body = ctrl_prefix(p, "256ELi2E");
+    if (!body) body = ctrl_prefix(p, "128ELi4E");
+    if (!body || !(p = ctrl_prefix(body, "NS0_8ReduceOpI")) ||
+        !*p || !strchr("lifdbh", *p)) return 0;
+    char in = *p++;
+    p = ctrl_prefix(p, "NS0_14func_wrapper_tI");
+    if (!p || !*p || (*p != in && *p != 'b')) return 0;
+    char out = *p++;
+    int op;
+    char suffix[128];
+    const char *q;
+    if ((q = ctrl_prefix(p, "NS0_"))) {
+        q = ctrl_skip_anon_ns(q);
+        if ((p = ctrl_prefix(q, "13MaxNanFunctorI"))) op = METAOPS_REDUCE_MAX;
+        else if ((p = ctrl_prefix(q, "13MinNanFunctorI"))) op = METAOPS_REDUCE_MIN;
+        else return 0;
+        snprintf(suffix, sizeof(suffix), "%cEEEEj%cLi4ELi4EEEEEvT1_", in, in);
+    } else if ((q = ctrl_prefix(p, "ZNS0_"))) {
+        q = ctrl_skip_anon_ns(q);
+        if ((p = ctrl_prefix(q, "11sum_functorI"))) op = METAOPS_REDUCE_SUM;
+        else if ((p = ctrl_prefix(q, "12prod_functorI"))) op = METAOPS_REDUCE_PROD;
+        else return 0;
+        snprintf(suffix, sizeof(suffix), "%c%c%cEclERNS_14TensorIteratorEEUl%c%cE_EEj%cLi4ELi4EEEEEvT1_",
+                 in, in, in, in, in, in);
+    } else if ((q = ctrl_prefix(p, "ZZZNS0_"))) {
+        q = ctrl_skip_anon_ns(q);
+        if ((p = ctrl_prefix(q, "14or_kernel_cuda"))) op = METAOPS_REDUCE_OR;
+        else if ((p = ctrl_prefix(q, "15and_kernel_cuda"))) op = METAOPS_REDUCE_AND;
+        else if ((p = ctrl_prefix(q, "16prod_kernel_cuda"))) op = METAOPS_REDUCE_PROD;
+        else return 0;
+        p = ctrl_prefix(p, "ERNS_14TensorIteratorEENKUlvE_clEvENKUlvE");
+        if (!p) return 0;
+        // The scalar dispatch lambda discriminator varies with the build.
+        while (*p >= '0' && *p <= '9') ++p;
+        snprintf(suffix, sizeof(suffix), "_clEvEUl%c%cE_EEj%cLi4ELi4EEEEEvT1_", out, in, out);
+    } else return 0;
+    if (out != ((op == METAOPS_REDUCE_OR || op == METAOPS_REDUCE_AND) ? 'b' : in) ||
+        strcmp(p, suffix)) return 0;
+    int width = metaops_elem_type_size(out);
+    // Empty wrapper, aligned accumulator identity, then 4-byte aligned ReduceConfig.
+    *r = (CtrlReduce){op, in, out, width == 1 ? 4 : 2 * width};
+    *op_size = ctrl_reduce_base(r) + 64;
+    return width;
+}
+
+// Jiterator's extern "C" reduction_prod_kernel takes one ReduceJitOp by value.
+// It omits the wrapper. Its identity (one) and accumulator size distinguish
+// the supported layouts within their common prefix, before copying the tail.
+static int ctrl_jit_prod_layout(const void *arg, size_t *op_size, CtrlReduce *r) {
+    if (!arg) return 0;
+    uint32_t words[3];
+    memcpy(words, arg, sizeof(words));
+    char tc;
+    if (words[1] == 4 && words[0] == 1) tc = 'i';
+    else if (words[1] == 4 && words[0] == 0x3f800000) tc = 'f';
+    else if (words[2] == 8 && words[0] == 1 && words[1] == 0) tc = 'l';
+    else if (words[2] == 8 && words[0] == 0 && words[1] == 0x3ff00000) tc = 'd';
+    else return 0;
+    int width = metaops_elem_type_size(tc);
+    *r = (CtrlReduce){METAOPS_REDUCE_PROD, tc, tc, width};
+    *op_size = ctrl_reduce_base(r) + 64;
+    return width;
+}
+
 static int ctrl_type(const char *p, const char *end) {
     if (!p) return 0;
     if (metaops_elem_type_size(*p) && !strcmp(p + 1, end)) return metaops_elem_type_size(*p);
@@ -2004,22 +1769,71 @@ static int ctrl_type(const char *p, const char *end) {
     return rest && !strcmp(rest, end) ? 2 : 0;
 }
 
-// Only the unsigned 32-bit TensorInfo layout has 212 bytes per descriptor.
-static int ctrl_topk_layout(const char *nm) {
-    const char *t = ctrl_prefix(nm, "gatherTopKI");
-    if (t) return ctrl_type(t, "");
-    t = ctrl_prefix(nm, "_ZN2at6native10gatherTopKI");
-    if (!t) return 0;
-    const char *dim = strstr(t, "jLi");
-    if (!dim || !ctrl_type(t, dim)) return 0;
-    const char *tail = dim + 3;
-    if (*tail == 'n') ++tail;
-    if (!*tail || !strchr("123", *tail)) return 0;
-    tail = ctrl_prefix(tail + 1, "ELb");
-    if (!tail || (*tail != '0' && *tail != '1') ||
-        strcmp(tail + 1, "EEEvNS_4cuda6detail10TensorInfoIT_T0_EES6_S6_bS6_S6_S7_S6_NS4_IlS6_EES6_"))
-        return 0;
-    return ctrl_type(t, dim);
+// The final pointer in sbtopk is an optional precomputed kth value. We rank
+// the inputs directly, so only slots 0..9 need to be snapshotted.
+static int ctrl_topk_layout(const char *nm, int *index_width) {
+    *index_width = 4;
+    const char *p = ctrl_prefix(nm, "gatherTopKI");
+    if (p) return ctrl_type(p, "");
+    p = ctrl_prefix(nm, "_ZN2at6native6sbtopk10gatherTopKI");
+    int sb = p != NULL;
+    if (!sb) p = ctrl_prefix(nm, "_ZN2at6native10gatherTopKI");
+    if (!p) return 0;
+    int width = metaops_elem_type_size(*p);
+    int nested = !width;
+    if (nested) {
+        const char *t = ctrl_prefix(p, "N3c104HalfE");
+        if (!t) t = ctrl_prefix(p, "N3c108BFloat16E");
+        if (!t) return 0;
+        p = t;
+        width = 2;
+    } else ++p;
+    if (*p == 'm' || *p == 'l') *index_width = 8;
+    else if (*p != 'j') return 0;
+    p = ctrl_prefix(p + 1, "Li");
+    if (!p) return 0;
+    if (!strncmp(p, "n1", 2)) p += 2;
+    else if (*p >= '1' && *p <= '3') ++p;
+    else return 0;
+    p = ctrl_prefix(p, "ELb");
+    if (!p || (*p != '0' && *p != '1')) return 0;
+    p = ctrl_prefix(p + 1, "EEEvNS_4cuda6detail10TensorInfoI");
+    if (!p) return 0;
+    if (!sb) return !nested && !strcmp(p, "T_T0_EES6_S6_bS6_S6_S7_S6_NS4_IlS6_EES6_") ? width : 0;
+    if (nested)
+        return !strcmp(p, "KT_T0_EESA_SA_bSA_SA_NS7_IS8_SA_EESA_NS7_IlSA_EESA_PS8_") ? width : 0;
+    return !strcmp(p, "KT_T0_EES8_S8_bS8_S8_NS5_IS6_S8_EES8_NS5_IlS8_EES8_PS6_") ||
+           !strcmp(p, "T_T0_EES7_S7_bS7_S7_S8_S7_NS5_IlS7_EES7_PS6_") ? width : 0;
+}
+
+static int ctrl_scatter_layout(const char *nm, int *index_width) {
+    const char *p = ctrl_prefix(nm, "_cuda_scatter_fill_internal_kernelOpaqueTypeILi");
+    int compact = p != NULL, local = 0;
+    if (!compact) {
+        const char *ns = ctrl_prefix(nm, "_ZN2at6native34_scatter_gather_elementwise_kernelILi128ELi8EZNS0_");
+        p = ctrl_skip_anon_ns(ns);
+        local = p != ns;
+        p = ctrl_prefix(p, "34_cuda_scatter_fill_internal_kernelI");
+        ns = ctrl_prefix(p, "NS0_");
+        if (local) {
+            // When both types are local, the second reuses the namespace.
+            if (!ns) ns = ctrl_prefix(p, "NS2_");
+        } else {
+            p = ctrl_skip_anon_ns(ns);
+            local = p != ns;
+            ns = p;
+        }
+        p = ctrl_prefix(ns, "10OpaqueTypeILi");
+    }
+    if (!p || !*p || !strchr("1248", *p)) return 0;
+    int width = *p - '0';
+    p = ctrl_prefix(p + 1, compact ? "E" : "EEE");
+    if (!p || (*p != 'l' && *p != 'i')) return 0;
+    *index_width = *p++ == 'l' ? 8 : 4;
+    if (compact) return !*p ? width : 0;
+    p = ctrl_prefix(p, "EclINS0_12TensorAssignEEEvRNS_14TensorIteratorES");
+    if (!p || *p != (local ? '5' : '4')) return 0;
+    return !strcmp(p + 1, "_lllRKT_EUliE_EEviT1_") ? width : 0;
 }
 
 static int ctrl_nocast_layout(const char *nm) {
@@ -2039,18 +1853,41 @@ static int ctrl_nocast_layout(const char *nm) {
     return ctrl_type(t, "E_EEvS4_RKT_EUliE_EEviT1_");
 }
 
-static int ctrl_cat_layout(const char *nm) {
-    const char *t = ctrl_prefix(nm, "CatArrayBatchedCopy_alignedK_contigOpaqueTypeILi");
-    if (t) return *t && strchr("1248", *t) && !strcmp(t + 1, "E") ? *t - '0' : 0;
-    t = ctrl_prefix(nm, "_ZN2at6native40_GLOBAL__N__f1f992fe_8_Shape_cu_49f7391c"
-                        "35CatArrayBatchedCopy_alignedK_contigINS1_10OpaqueTypeILj");
-    if (!t || !*t || !strchr("1248", *t)) return 0;
-    int width = *t - '0';
-    t = ctrl_prefix(t + 1, "EEEjLi");
-    if (!t || !*t || !strchr("1234", *t) ||
-        strcmp(t + 1, "ELi128ELi1ELi16EEEvPT_NS1_25CatArrInputTensorMetadataIS5_T0_XT2_EXT3_EEE"
-                      "NS1_16TensorSizeStrideIS8_Lj4EEEiS8_")) return 0;
+static int ctrl_cat_layout(const char *nm, CtrlCat *cat) {
+    const char *p = ctrl_prefix(nm, "CatArrayBatchedCopy_alignedK_contigOpaqueTypeILi");
+    if (p) return *p && strchr("1248", *p) && !strcmp(p + 1, "E") ? *p - '0' : 0;
+    const char *ns = ctrl_prefix(nm, "_ZN2at6native");
+    const char *type = ctrl_skip_anon_ns(ns);
+    if (ns == type) return 0;
+    p = ctrl_prefix(type, "30CatArrayBatchedCopy_vectorizedI");
+    int vectorized = p != NULL;
+    if (!p) p = ctrl_prefix(type, "35CatArrayBatchedCopy_alignedK_contigI");
+    int aligned = !vectorized && p != NULL;
+    if (!p) p = ctrl_prefix(type, "26CatArrayBatchedCopy_contigI");
+    p = ctrl_prefix(p, "NS1_10OpaqueTypeILj");
+    if (!p || !*p || !strchr("1248", *p)) return 0;
+    int width = *p - '0';
+    p = ctrl_prefix(p + 1, "EEEjLi");
+    if (!p || *p < '1' || *p > '4') return 0;
+    cat->dims = *p - '0';
+    p = ctrl_prefix(p + 1, "ELi128ELi1");
+    if (!p) return 0;
+    if (vectorized) {
+        char suffix[128];
+        cat->lanes = 16 / width;
+        snprintf(suffix, sizeof(suffix), "ELi16ELi%dEEEvPcNS1_25CatArrInputTensorMetadataIT_T0_XT2_EXT3_EEE"
+                 "NS1_16TensorSizeStrideIS8_Lj4EEEiS8_", cat->lanes);
+        if (strcmp(p, suffix)) return 0;
+    } else {
+        if (aligned) p = ctrl_prefix(p, !strncmp(p, "ELi8", 4) ? "ELi8" : "ELi16");
+        if (!p || strcmp(p, "EEEvPT_NS1_25CatArrInputTensorMetadataIS5_T0_XT2_EXT3_EEE"
+                            "NS1_16TensorSizeStrideIS8_Lj4EEEiS8_")) return 0;
+    }
     return width;
+}
+
+static int ctrl_element_tail(const char *p) {
+    return p && (!strcmp(p, "0EEEviT0_T1_") || !strcmp(p, "1EEEviT0_T1_"));
 }
 
 static int ctrl_element_layout(const char *nm, size_t sizes[10]) {
@@ -2058,7 +1895,29 @@ static int ctrl_element_layout(const char *nm, size_t sizes[10]) {
     const char *mangled = ctrl_prefix(nm, "_ZN2at6native29vectorized_elementwise_kernelILi");
     if (mangled) {
         if (!*mangled || !strchr("1248", *mangled) || mangled[1] != 'E') return 0;
-        p = ctrl_prefix(mangled + 2, "NS0_");
+        const char *lambda = ctrl_prefix(mangled + 2, "ZNS0_");
+        if (lambda) {
+            const char *t = ctrl_prefix(lambda, "21compare_scalar_kernelI");
+            int compare = t != NULL;
+            if (!compare) t = ctrl_prefix(lambda, "27converting_copy_kernel_cudaI");
+            int w = t ? metaops_elem_type_size(*t) : 0;
+            if (!w) return 0;
+            const char *tail;
+            if (compare) {
+                tail = ctrl_prefix(t + 1, "EEvRNS_18TensorIteratorBaseENS0_");
+                tail = ctrl_prefix(ctrl_skip_anon_ns(tail), "6OpTypeET_EUl");
+            } else {
+                if (*t != 'b' && *t != 'i') return 0;
+                tail = ctrl_prefix(t + 1, "lEEvRNS_18TensorIteratorBaseEEUl");
+            }
+            if (!tail || *tail != *t ||
+                !ctrl_element_tail(ctrl_prefix(tail + 1, "E_St5arrayIPcLm2EELb"))) return 0;
+            sizes[0] = 4;
+            sizes[1] = compare ? metaops_elem_align(4, w) + w : 1;
+            sizes[2] = 2 * sizeof(void *);
+            return compare ? 1 : 8;
+        }
+        p = ctrl_skip_anon_ns(ctrl_prefix(mangled + 2, "NS0_"));
     }
     if (!p) return 0;
     enum { SCALAR, PAIR, UNARY, COMPARE_SCALAR, COMPARE_PAIR, BINARY };
@@ -2087,6 +1946,7 @@ static int ctrl_element_layout(const char *nm, size_t sizes[10]) {
         int arity = layouts[i].arity, capture = layouts[i].capture;
         int output = capture == COMPARE_SCALAR || capture == COMPARE_PAIR ? 1 : w;
         const char *tail = t + 1;
+        int functor_size = 1;
         if (capture == UNARY || capture == BINARY) {
             if (t[1] != t[0] || !(output = metaops_elem_type_size(t[2]))) return 0;
             const char *ops[] = {"SubFunctor", "AddFunctor", "MulFunctor", "DivFunctor",
@@ -2094,31 +1954,35 @@ static int ctrl_element_layout(const char *nm, size_t sizes[10]) {
                                  "CompareLtFunctor", "CompareLeFunctor", "CompareGtFunctor",
                                  "CompareGeFunctor", "BitwiseAndFunctor", "BitwiseXorFunctor",
                                  "BitwiseOrFunctor"};
+            const char *functor = mangled ? ctrl_skip_anon_ns(ctrl_prefix(t + 3, "NS0_")) : t + 3;
             tail = NULL;
             for (size_t j = 0; j < sizeof(ops) / sizeof(*ops); ++j) {
                 if (mangled)
-                    snprintf(token, sizeof(token), "NS0_%zu%sI%cEE", strlen(ops[j]), ops[j], *t);
+                    snprintf(token, sizeof(token), "%zu%sI%cEE", strlen(ops[j]), ops[j], *t);
                 else
                     snprintf(token, sizeof(token), "%sI%cE", ops[j], *t);
-                if ((tail = ctrl_prefix(t + 3, token))) break;
+                if ((tail = ctrl_prefix(functor, token))) {
+                    if (!strncmp(ops[j], "Compare", 7) && t[2] != 'b') return 0;
+                    if (!strcmp(ops[j], "CompareEqFunctor")) functor_size = 4;
+                    break;
+                }
             }
-            // The comparison kernel has a compiler-local namespace.
-            if (!tail && control_compare_signature(nm)) tail = strstr(t, "EESt5array");
             if (!tail) return 0;
         }
         if (mangled) {
             snprintf(token, sizeof(token), "EESt5arrayIPcLm%dEELb", arity);
             tail = ctrl_prefix(tail, token);
-            if (!tail || (strcmp(tail, "0EEEviT0_T1_") && strcmp(tail, "1EEEviT0_T1_"))) return 0;
+            if (!ctrl_element_tail(tail)) return 0;
         } else if (*tail)
             return 0;
         sizes[0] = 4;
         switch (capture) {
         case COMPARE_SCALAR: sizes[1] = metaops_elem_align(4, w) + w; break;
         case COMPARE_PAIR: sizes[1] = 4; break;
-        case BINARY: sizes[1] = 1; break;
+        case BINARY: sizes[1] = functor_size; break;
         case SCALAR: sizes[1] = w; break;
-        case PAIR: case UNARY: sizes[1] = 2 * w; break;
+        case UNARY: sizes[1] = metaops_elem_align(functor_size, w) + w; break;
+        case PAIR: sizes[1] = 2 * w; break;
         }
         sizes[2] = arity * sizeof(void *);
         return output;
@@ -2138,28 +2002,22 @@ static void ctrl_fallback(CtrlLaunch *k) {
     int n;
     if (k->kind == CTRL_REDUCE) {
         MetaOpsReduceConfig cfg;
-        int off;
-        metaops_parse_reduce_config(k->name, a[0], &cfg, &off);
-        size_t base = (off + sizeof(cfg) + 404 + 504 + 7) & ~(size_t)7;
+        metaops_parse_reduce_config(&k->reduce, a[0], &cfg);
+        size_t base = ctrl_reduce_base(&k->reduce);
         if (cfg.num_outputs > 0)
             ctrl_invalidate((char *)a[0] + base + 8, cfg.num_outputs, k->output_width);
     } else if (k->kind == CTRL_TOPK) {
-        uint32_t top, slices;
-        memcpy(&top, a[2], 4);
-        memcpy(&slices, a[4], 4);
-        ctrl_invalidate(a[6], (size_t)top * slices, k->output_width);
-        ctrl_invalidate(a[8], (size_t)top * slices, 8);
+        size_t top = ctrl_index(a[2], k->index_width), slices = ctrl_index(a[4], k->index_width);
+        size_t count;
+        if (__builtin_mul_overflow(top, slices, &count)) return;
+        ctrl_invalidate(a[6], count, k->output_width);
+        ctrl_invalidate(a[8], count, 8);
     } else if (k->kind == CTRL_SCATTER) {
         int64_t count;
         memcpy(&count, (char *)a[1] + 544, 8);
         if (count > 0) ctrl_invalidate((char *)a[1] + 528, count, k->output_width);
     } else if (k->kind == CTRL_CAT) {
-        uint32_t sizes[4];
-        memcpy(sizes, a[2], sizeof(sizes));
-        size_t count = 1;
-        for (int d = 0; d < 4; d++)
-            if (__builtin_mul_overflow(count, sizes[d], &count)) return;
-        ctrl_invalidate(a[0], count, k->output_width);
+        ctrl_invalidate(a[0], ctrl_cat_count(k->cat, a[2]), k->output_width);
     } else {
         memcpy(&n, a[0], 4);
         if (n <= 0) return;
@@ -2187,12 +2045,14 @@ static int run_ctrl(void *data) {
     virtual_input = ctrl_io_error = 0;
     int ok = 0;
     switch (k->kind) {
-    case CTRL_REDUCE: ok = metaops_try_emulate_reduce_kernel(nm, a); break;
-    case CTRL_TOPK: ok = metaops_try_emulate_gather_topk(nm, a); break;
-    case CTRL_SCATTER: ok = metaops_try_emulate_scatter_fill(nm, a); break;
+    case CTRL_REDUCE: ok = metaops_try_emulate_reduce_kernel(&k->reduce, a[0]); break;
+    case CTRL_TOPK: ok = metaops_try_emulate_gather_topk(nm, a, k->index_width, k->output_width); break;
+    case CTRL_SCATTER:
+        ok = metaops_try_emulate_scatter_fill(a, k->output_width, k->index_width, !strncmp(nm, "_cuda_", 6));
+        break;
     case CTRL_NOCAST: ok = metaops_try_emulate_nocast_direct_copy(nm, a); break;
     case CTRL_ELEMENT: ok = metaops_try_emulate_elementwise_kernel(nm, a, k->pointers); break;
-    case CTRL_CAT: ok = metaops_try_emulate_cat_aligned(nm, k->grid, a); break;
+    case CTRL_CAT: ok = metaops_try_emulate_cat(k->cat, k->output_width, k->grid.y, a); break;
     }
     // Emulation is optional. The launch boundary always submits modeled time.
     if (!ok || ctrl_io_error || virtual_input) ctrl_fallback(k);
@@ -2204,19 +2064,19 @@ static int launch_ctrl(const char *nm, dim3 grid, void **args, void *stream) {
     CtrlKind kind;
     int width = 0;
     if (!nm || !args) return 0;
-    const char *scatter = ctrl_prefix(nm, "_cuda_scatter_fill_internal_kernelOpaqueTypeILi");
-    if (control_sum_signature(nm) || !strcmp(nm, "reduce_kernel_sum_functor8ReduceOpIl")) {
+    int index_width = 0;
+    CtrlReduce reduce = {0};
+    CtrlCat cat = {0};
+    if ((width = ctrl_reduce_layout(nm, &sizes[0], &reduce)) ||
+        (!strcmp(nm, "reduction_prod_kernel") &&
+         (width = ctrl_jit_prod_layout(args[0], &sizes[0], &reduce)))) {
         kind = CTRL_REDUCE;
-        width = 8;
-        sizes[0] = control_sum_signature(nm) ? sizeof(ControlSumLong) : 1040;
-    } else if ((width = ctrl_topk_layout(nm))) {
+    } else if ((width = ctrl_topk_layout(nm, &index_width))) {
         kind = CTRL_TOPK;
-        sizes[0] = sizes[6] = sizes[8] = 212;
-        sizes[1] = sizes[2] = sizes[4] = sizes[5] = sizes[7] = sizes[9] = 4;
+        sizes[0] = sizes[6] = sizes[8] = 12 + 50 * index_width;
+        sizes[1] = sizes[2] = sizes[4] = sizes[5] = sizes[7] = sizes[9] = index_width;
         sizes[3] = 1;
-    } else if (scatter && *scatter && strchr("1248", *scatter) &&
-               (!strcmp(scatter + 1, "El") || !strcmp(scatter + 1, "Ei"))) {
-        width = *scatter - '0';
+    } else if ((width = ctrl_scatter_layout(nm, &index_width))) {
         kind = CTRL_SCATTER;
         sizes[0] = 4;
         sizes[1] = 552 + width;
@@ -2232,13 +2092,14 @@ static int launch_ctrl(const char *nm, dim3 grid, void **args, void *stream) {
         sizes[5] = sizes[6] = 8;
     } else if ((width = ctrl_element_layout(nm, sizes))) {
         kind = CTRL_ELEMENT;
-    } else if ((width = ctrl_cat_layout(nm))) {
+    } else if ((width = ctrl_cat_layout(nm, &cat))) {
         if (!grid.y || grid.y > 128) return 0;
         kind = CTRL_CAT;
         sizes[0] = 8;
         sizes[1] = 2048 + 4 * grid.y;
         sizes[2] = 32;
         sizes[3] = 4;
+        if (cat.dims) sizes[4] = 4;
     } else {
         if (getenv("METAOPS_STRICT")) fprintf(stderr, "[metaops] unmodeled kernel %s\n", nm);
         return 0;
@@ -2246,8 +2107,20 @@ static int launch_ctrl(const char *nm, dim3 grid, void **args, void *stream) {
     CtrlLaunch *k = calloc(1, sizeof(*k) + strlen(nm) + 1);
     if (!k) return 2;
     strcpy(k->name, nm);
+    // Do not interpret compiler-generated text as a functor name in the worker.
+    if (kind == CTRL_ELEMENT) {
+        char *p = k->name;
+        while (*p) {
+            const char *end = ctrl_skip_anon_ns(p);
+            if (end == p) ++p;
+            else memmove(p, end, strlen(end) + 1);
+        }
+    }
     k->grid = grid;
     k->kind = kind;
+    k->reduce = reduce;
+    k->cat = cat;
+    k->index_width = index_width;
     k->output_width = width;
     k->pointers = sizes[2] / sizeof(void *);
     size_t pos = 0;
