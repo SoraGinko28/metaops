@@ -10,6 +10,7 @@ binaries can run on CPU-only nodes or with 0 MiB real GPU memory.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import shutil
@@ -264,8 +265,12 @@ def _build_inputs(csrc: Path, compiler: str, cuda: Path | None, nvtx: Path | Non
     if binary:
         files.append(Path(binary))
     revisions = {}
-    for path in files:
+    source_hash = hashlib.sha256()
+    for path in sorted(files):
         if path.is_file():
+            if path.parent == csrc:
+                source_hash.update(path.name.encode())
+                source_hash.update(path.read_bytes())
             stat = path.stat()
             revisions[str(path)] = [stat.st_mtime_ns, stat.st_size]
     return {
@@ -274,12 +279,18 @@ def _build_inputs(csrc: Path, compiler: str, cuda: Path | None, nvtx: Path | Non
         "nvtx": str(nvtx),
         "CPATH": os.environ.get("CPATH"),
         "revisions": revisions,
+        "source_sha256": source_hash.hexdigest(),
     }
 
 
 def _compile_interposer(csrc: Path, tmp: Path, compiler: str, cuda: Path | None, nvtx: Path | None) -> int:
     version_map = csrc / "metaops_cuda.map"
-    sources = [csrc / "metaops_cuda.c", csrc / "metaops_nvtx.c"]
+    sources = [
+        csrc / "metaops_cuda.c",
+        csrc / "metaops_nvtx.c",
+        csrc / "metaops_async_engine.c",
+        csrc / "metaops_tcp_transport.c",
+    ]
     flags = [f"-I{csrc}"]
     if nvtx:
         flags.append(f"-I{nvtx}")

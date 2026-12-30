@@ -29,7 +29,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmBatchedEx,
     (void)algo;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, Atype);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, Atype);
     return 0;
 }
 
@@ -62,7 +62,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmBatchedEx_64,
     (void)algo;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, Atype);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, Atype);
     return 0;
 }
 
@@ -93,7 +93,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmEx_64,
     (void)algo;
     if (m < 0 || n < 0 || k < 0)
         return 7;
-    record_cublas_gemm(m, n, k, 1, Atype);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, 1, Atype);
     return 0;
 }
 
@@ -129,7 +129,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmStridedBatchedEx_64,
     (void)algo;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, Atype);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, Atype);
     return 0;
 }
 
@@ -156,7 +156,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemmBatched,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 2);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 2);
     return 0;
 }
 
@@ -183,7 +183,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemmBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 2);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 2);
     return 0;
 }
 
@@ -214,7 +214,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemmStridedBatched,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 2);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 2);
     return 0;
 }
 
@@ -245,7 +245,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemmStridedBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 2);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 2);
     return 0;
 }
 
@@ -270,7 +270,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemm_64,
     (void)ldc;
     if (m < 0 || n < 0 || k < 0)
         return 7;
-    record_cublas_gemm(m, n, k, 1, 2);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, 1, 2);
     return 0;
 }
 
@@ -297,7 +297,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemmBatched,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 0);
     return 0;
 }
 
@@ -324,7 +324,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemmBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 0);
     return 0;
 }
 
@@ -355,7 +355,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemmStridedBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 0);
     return 0;
 }
 
@@ -380,7 +380,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemm_v2_64,
     (void)ldc;
     if (m < 0 || n < 0 || k < 0)
         return 7;
-    record_cublas_gemm(m, n, k, 1, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, 1, 0);
     return 0;
 }
 
@@ -407,7 +407,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemmBatched,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 1);
     return 0;
 }
 
@@ -434,7 +434,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemmBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 1);
     return 0;
 }
 
@@ -465,7 +465,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemmStridedBatched,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 1);
     return 0;
 }
 
@@ -496,7 +496,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemmStridedBatched_64,
     (void)batchCount;
     if (m < 0 || n < 0 || k < 0 || batchCount < 0)
         return 7;
-    record_cublas_gemm(m, n, k, batchCount, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, batchCount, 1);
     return 0;
 }
 
@@ -521,7 +521,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemm_v2_64,
     (void)ldc;
     if (m < 0 || n < 0 || k < 0)
         return 7;
-    record_cublas_gemm(m, n, k, 1, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, n, k, 1, 1);
     return 0;
 }
 
@@ -543,7 +543,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemv_v2,
     (void)incy;
     if (m < 0 || n < 0 || !incx || !incy)
         return 7;
-    record_cublas_gemm(m, 1, n, 1, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, 1, n, 1, 0);
     return 0;
 }
 
@@ -565,7 +565,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemv_v2_64,
     (void)incy;
     if (m < 0 || n < 0 || !incx || !incy)
         return 7;
-    record_cublas_gemm(m, 1, n, 1, 0);
+    record_cublas_gemm(async_blas_stream(handle), m, 1, n, 1, 0);
     return 0;
 }
 
@@ -587,7 +587,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemv_v2,
     (void)incy;
     if (m < 0 || n < 0 || !incx || !incy)
         return 7;
-    record_cublas_gemm(m, 1, n, 1, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, 1, n, 1, 1);
     return 0;
 }
 
@@ -609,7 +609,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemv_v2_64,
     (void)incy;
     if (m < 0 || n < 0 || !incx || !incy)
         return 7;
-    record_cublas_gemm(m, 1, n, 1, 1);
+    record_cublas_gemm(async_blas_stream(handle), m, 1, n, 1, 1);
     return 0;
 }
 
